@@ -15,6 +15,7 @@ The accelerometer is mounted rotated relative to the panel: gravity along +y = t
 the boot console (fbcon=rotate:3) is drawn for; -y = the other landscape (rotation 1).
 """
 import glob, os, sys, time
+import tablet_wayland
 
 CONF = "/etc/default/tablet-rotate"
 ROT = "/sys/class/graphics/fbcon/rotate_all"
@@ -57,10 +58,29 @@ def rd(p):
     return int(open(p).read())
 
 
+def current_rotation():
+    record = tablet_wayland.session()
+    if record is not None:
+        return tablet_wayland.rotation() if record['phase'] == 'desktop' else None
+    return int(open(CUR).read())
+
+
+def set_rotation(value):
+    record = tablet_wayland.session()
+    if record is not None:
+        if record['phase'] != 'desktop':
+            return False
+        tablet_wayland.rotation(value)
+    else:
+        open(ROT, 'w').write(str(value))
+    return True
+
+
 def main():
     mp, lock = conf()
     if lock:
-        open(ROT, "w").write(lock)
+        while not set_rotation(int(lock)):
+            time.sleep(0.1)
         print(f"tablet-rotate: locked at {lock}", flush=True)
         return
     dev = accel_dir()
@@ -86,9 +106,8 @@ def main():
             cand, n = new, 0
         n += new is not None and new == cand
         if cand is not None and n >= HOLD:
-            cur = int(open(CUR).read())
-            if cand != cur:
-                open(ROT, "w").write(str(cand))
+            cur = current_rotation()
+            if cand != cur and set_rotation(cand):
                 print(f"tablet-rotate: x={x} y={y} -> rotation {cand}", flush=True)
             last = cand
         screen_off = BL and not rd(BL[0])

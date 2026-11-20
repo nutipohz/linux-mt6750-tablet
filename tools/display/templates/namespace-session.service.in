@@ -1,0 +1,26 @@
+[Unit]
+DefaultDependencies=no
+Description=Owned non-root single-output compositor, no independent idle policy
+ConditionKernelVersion=@KERNEL_RELEASE@
+[Service]
+Type=exec
+User=@DISPLAY_USER@
+Group=@DISPLAY_USER@
+SupplementaryGroups=render video
+RuntimeDirectory=@LCD_NAMESPACE@/wayland
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+Environment=XDG_RUNTIME_DIR=@RUNTIME_DIR@/wayland WAYLAND_DISPLAY=wayland-0 LIBSEAT_BACKEND=seatd SEATD_SOCK=@RUNTIME_DIR@/seat/seatd.sock WLR_BACKENDS=drm,libinput GDK_BACKEND=wayland HOME=@RUNTIME_DIR@/wayland
+EnvironmentFile=@RUNTIME_DIR@/session.env
+ExecStart=@TRIAL_DIR@/runtime/launch/labwc -C @TRIAL_DIR@/desktop
+KillMode=control-group
+TimeoutStopSec=10
+Restart=no
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+DevicePolicy=closed
+DeviceAllow=char-drm rw
+DeviceAllow=char-input r

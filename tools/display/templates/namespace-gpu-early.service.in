@@ -1,0 +1,16 @@
+[Unit]
+Description=Display candidate full qualified recovery restoration before admission
+DefaultDependencies=no
+Requires=local-fs.target @LCD_NAMESPACE@-gpu-deadline.timer @LCD_NAMESPACE@-policy.service
+After=local-fs.target @LCD_NAMESPACE@-gpu-deadline.timer @LCD_NAMESPACE@-policy.service
+Before=basic.target tablet-panfrost-early.service mt6755-wifi.service tablet-camera.service tablet-fm.service mainline-default.service shutdown.target
+Conflicts=shutdown.target
+ConditionKernelVersion=@KERNEL_RELEASE@
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+UMask=0077
+TimeoutStartSec=150
+ExecStart=/usr/bin/python3 -B @TRIAL_DIR@/persistent-control.py @TRIAL_DIR@/manifest.json early
+[Install]
+RequiredBy=basic.target

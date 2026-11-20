@@ -1,0 +1,15 @@
+[Unit]
+Description=Checked full qualified return, no forced GPU/WMT unload
+DefaultDependencies=no
+Requires=local-fs.target
+After=local-fs.target
+StartLimitIntervalSec=infinity
+StartLimitBurst=2
+ConditionKernelVersion=@KERNEL_RELEASE@
+[Service]
+Type=oneshot
+UMask=0077
+TimeoutStartSec=150
+Restart=on-failure
+RestartSec=3s
+ExecStart=/usr/bin/python3 -B @TRIAL_DIR@/persistent-control.py @TRIAL_DIR@/manifest.json deadline

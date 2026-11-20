@@ -1,0 +1,10 @@
+[Unit]
+Description=Start the qualified LCD owner after native boot
+ConditionKernelVersion=@KERNEL_RELEASE@
+ConditionPathExists=@OWNER_DIR@/enabled.json
+[Timer]
+OnBootSec=180s
+AccuracySec=1s
+Unit=@LCD_NAMESPACE@-persistent-display.service
+[Install]
+WantedBy=timers.target

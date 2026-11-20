@@ -1,0 +1,15 @@
+[Unit]
+Description=Automatic fixed351MHz Panfrost known-case gate; baseline recovery remains restored until accepted
+OnFailure=@LCD_NAMESPACE@-gpu-deadline.service
+Requires=@LCD_NAMESPACE@-gpu-early.service
+Wants=@SHARE_MOUNT_UNIT@
+After=@LCD_NAMESPACE@-gpu-early.service ssh.service openvpn-client@mediatek.service mt6755-wifi.service tablet-btbridge.service bluetooth.service opengps.service gpsd.service tablet-pwrkey.service tablet-rotate.service tablet-cpufreq.service tablet-camera.service tablet-fm.service tablet-netwatch.service @SHARE_GUARD@.service docker.service containerd.service @SHARE_MOUNT_UNIT@
+ConditionKernelVersion=@KERNEL_RELEASE@
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+UMask=0077
+ExecStart=/usr/bin/python3 -B @TRIAL_DIR@/persistent-control.py @TRIAL_DIR@/manifest.json auto
+TimeoutStartSec=90s
+TimeoutStopSec=10s
+KillMode=control-group

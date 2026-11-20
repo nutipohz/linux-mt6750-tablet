@@ -1,0 +1,17 @@
+[Unit]
+Description=Qualified native LCD owner with checked console return
+ConditionKernelVersion=@KERNEL_RELEASE@
+ConditionPathExists=@OWNER_DIR@/enabled.json
+After=mainline-default.service @LCD_NAMESPACE@-gpu-owned-test.service dbus.service ssh.service openvpn-client@mediatek.service mt6755-wifi.service tablet-btbridge.service bluetooth.service opengps.service gpsd.service tablet-pwrkey.service tablet-rotate.service tablet-cpufreq.service tablet-camera.service tablet-fm.service tablet-netwatch.service @SHARE_GUARD@.service docker.service containerd.service
+[Service]
+Type=exec
+UMask=0022
+Restart=no
+KillMode=mixed
+TimeoutStopSec=70
+MemoryMax=512M
+TasksMax=96
+NoNewPrivileges=yes
+StandardOutput=append:@OWNER_DIR@/guardian.stdout
+StandardError=append:@OWNER_DIR@/guardian.stderr
+ExecStart=/usr/bin/python3 -B @OWNER_DIR@/display.py

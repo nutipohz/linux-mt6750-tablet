@@ -1,0 +1,13 @@
+[Unit]
+Description=Independent unchanged boot-2400 candidate return deadline
+DefaultDependencies=no
+Before=basic.target @LCD_NAMESPACE@-gpu-early.service shutdown.target
+Conflicts=shutdown.target
+ConditionKernelVersion=@KERNEL_RELEASE@
+[Timer]
+OnBootSec=2400s
+AccuracySec=1s
+RandomizedDelaySec=0
+Unit=@LCD_NAMESPACE@-gpu-deadline.service
+[Install]
+WantedBy=timers.target

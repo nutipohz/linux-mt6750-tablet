@@ -11,6 +11,7 @@ Requires Debian python3-pil and fonts-dejavu-core, already installed on this tab
 import argparse, datetime, fcntl, glob, json, math, mmap, os, random, re, signal, socket, struct, subprocess, sys, textwrap, time
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
+import tablet_wayland
 
 ROTATION = '/sys/class/graphics/fbcon/rotate'
 STATE = os.environ.get('AMBIENT_STATE_PATH', '/run/tablet-ambient.json')
@@ -352,6 +353,8 @@ class FM:
 
 
 def read(path, default='?'):
+    if path == ROTATION and tablet_wayland.ready():
+        return str(tablet_wayland.rotation())
     try:
         return Path(path).read_text().strip()
     except OSError:
@@ -648,6 +651,7 @@ def main():
     gps = dict(socket=None, retry=0, buffer=b'', mode=None, used=None, tpv_at=0, sky_at=0, fix_time=None)
     previous = counters()
     tty = fb = mm = None
+    presenter = None
     original_mode = None
     saved_pixels = None
     fm = None
@@ -673,20 +677,23 @@ def main():
                                   peak_dbfs=fm.peak_dbfs, clipped=fm.clipped)), flush=True)
             return
         if not a.render:
-            if read('/sys/class/tty/tty0/active') != 'tty1':
-                raise RuntimeError('tty1 is not active')
-            if read('/sys/class/graphics/fb0/virtual_size') != '800,1280' or read('/sys/class/graphics/fb0/stride') != '3200' or read('/sys/class/graphics/fb0/bits_per_pixel') != '32':
-                raise RuntimeError('unexpected framebuffer geometry')
-            tty = os.open('/dev/tty1', os.O_RDWR | os.O_NOCTTY)
-            fcntl.flock(tty, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            original_mode = struct.unpack('i', fcntl.ioctl(tty, 0x4B3B, b'\0'*4))[0]
-            if original_mode != 0:
-                raise RuntimeError('console already in graphics mode')
-            fb = os.open('/dev/fb0', os.O_RDWR)
-            mm = mmap.mmap(fb, 3200*1280, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
-            if a.volume_osd:
-                saved_pixels = mm[:]
-            fcntl.ioctl(tty, 0x4B3A, 1)
+            if tablet_wayland.ready():
+                presenter = tablet_wayland.Presenter()
+            else:
+                if read('/sys/class/tty/tty0/active') != 'tty1':
+                    raise RuntimeError('tty1 is not active')
+                if read('/sys/class/graphics/fb0/virtual_size') != '800,1280' or read('/sys/class/graphics/fb0/stride') != '3200' or read('/sys/class/graphics/fb0/bits_per_pixel') != '32':
+                    raise RuntimeError('unexpected framebuffer geometry')
+                tty = os.open('/dev/tty1', os.O_RDWR | os.O_NOCTTY)
+                fcntl.flock(tty, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                original_mode = struct.unpack('i', fcntl.ioctl(tty, 0x4B3B, b'\0'*4))[0]
+                if original_mode != 0:
+                    raise RuntimeError('console already in graphics mode')
+                fb = os.open('/dev/fb0', os.O_RDWR)
+                mm = mmap.mmap(fb, 3200*1280, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+                if a.volume_osd:
+                    saved_pixels = mm[:]
+                fcntl.ioctl(tty, 0x4B3A, 1)
         if not a.volume_osd:
             fm = FM(enabled=not a.render)
         next_stats, old_rotation, base = 0, None, None
@@ -708,7 +715,9 @@ def main():
                 gps_poll(gps)
                 fm.poll()
             if a.volume_osd:
-                if saved_pixels is not None:
+                if presenter is not None:
+                    base = Image.new('RGBA', (1280,800) if rotation % 2 else (800,1280), (0,0,0,0))
+                elif saved_pixels is not None:
                     base = Image.frombytes('RGB', (800,1280), saved_pixels, 'raw', 'BGRX')
                     base = physical(base, (-rotation) % 4)
                 else:
@@ -739,40 +748,47 @@ def main():
             if a.render:
                 image.save(a.render)
                 break
-            mm[:] = physical(image, rotation).convert('RGBA').tobytes('raw', 'BGRA')
+            if presenter is not None:
+                presenter.present(image)
+            else:
+                mm[:] = physical(image, rotation).convert('RGBA').tobytes('raw', 'BGRA')
             if deadline is None:
                 deadline = time.monotonic()+a.seconds
             frames += 1
             time.sleep(max(0, 0.1-(time.monotonic()-now)))
     finally:
         try:
-            if fm is not None:
-                fm.close()
+            if presenter is not None:
+                presenter.close()
         finally:
             try:
+                if fm is not None:
+                    fm.close()
+            finally:
                 try:
                     try:
-                        if mm is not None:
-                            try:
-                                if saved_pixels is not None:
-                                    mm[:] = saved_pixels
-                            finally:
-                                mm.close()
-                    finally:
-                        if fb is not None:
-                            os.close(fb)
-                finally:
-                    if tty is not None:
                         try:
-                            if original_mode == 0:
-                                fcntl.ioctl(tty, 0x4B3A, original_mode)
+                            if mm is not None:
+                                try:
+                                    if saved_pixels is not None:
+                                        mm[:] = saved_pixels
+                                finally:
+                                    mm.close()
                         finally:
-                            os.close(tty)
-            finally:
-                if gps['socket'] is not None:
-                    gps['socket'].close()
-                elapsed = max(0.001, time.monotonic()-started)
-                print(f'tablet-sentinel: {frames} frames in {elapsed:.2f}s, {frames/elapsed:.1f} fps, {time.process_time()-cpu_started:.2f}s CPU', file=sys.stderr, flush=True)
+                            if fb is not None:
+                                os.close(fb)
+                    finally:
+                        if tty is not None:
+                            try:
+                                if original_mode == 0:
+                                    fcntl.ioctl(tty, 0x4B3A, original_mode)
+                            finally:
+                                os.close(tty)
+                finally:
+                    if gps['socket'] is not None:
+                        gps['socket'].close()
+                    elapsed = max(0.001, time.monotonic()-started)
+                    print(f'tablet-sentinel: {frames} frames in {elapsed:.2f}s, {frames/elapsed:.1f} fps, {time.process_time()-cpu_started:.2f}s CPU', file=sys.stderr, flush=True)
 
 
 

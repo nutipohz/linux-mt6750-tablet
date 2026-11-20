@@ -1,0 +1,11 @@
+[Unit]
+Description=Candidate-only alias and explicit modprobe exclusion before udev
+DefaultDependencies=no
+Before=sysinit.target systemd-udevd.service systemd-udev-trigger.service systemd-modules-load.service @LCD_NAMESPACE@-gpu-early.service
+ConditionKernelVersion=@KERNEL_RELEASE@
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+UMask=0077
+ExecStart=/usr/bin/python3 -B @TRIAL_DIR@/@LCD_NAMESPACE@-bootstrap.py policy
+TimeoutStartSec=15

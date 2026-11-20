@@ -70,8 +70,10 @@ It is not a polished distribution.
 
 Not accepted yet: analogue playback, microphones/jack wiring, autofocus, calibrated
 colour/physical chirality, standard-app/libcamera compliance, live suspend stress,
-indefinite soak, and repeated-boot coverage. CPU frequency scaling beyond the boot
-loader's operating point uses a small two-point userspace governor; the GPU is unsupported.
+indefinite soak, and extensive repeated-boot coverage. CPU frequency scaling beyond the boot
+loader's operating point uses a small two-point userspace governor; GPU DVFS, physical GPU resource release, and whole-system sleep remain unqualified.
+Optional retained-clock GPU rendering and physical Wayland/simpledrm presentation
+have passed bounded native qualification; see [the source and exact scope](GPU-LCD.md).
 
 ## Building
 

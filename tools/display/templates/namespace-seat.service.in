@@ -1,0 +1,27 @@
+[Unit]
+DefaultDependencies=no
+Description=Owned private display seat, no global seatd socket
+ConditionKernelVersion=@KERNEL_RELEASE@
+[Service]
+Type=exec
+User=root
+Group=render
+RuntimeDirectory=@LCD_NAMESPACE@/seat
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+BindPaths=@RUNTIME_DIR@/seat:/run
+ExecStart=@TRIAL_DIR@/runtime/launch/seatd -g render -l error
+KillMode=control-group
+TimeoutStopSec=10
+Restart=no
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+DevicePolicy=closed
+DeviceAllow=char-drm rw
+DeviceAllow=char-input rw
+DeviceAllow=/dev/tty0 rw
+DeviceAllow=/dev/tty2 rw
+DeviceAllow=/dev/tty rw

@@ -1,0 +1,133 @@
+import pathlib,importlib.util,sys,json,os,hashlib,base64
+sys.dont_write_bytecode=True
+P=pathlib.Path
+s=importlib.util.spec_from_file_location("display",P('@TRIAL_DIR@/persistent-control.py'))
+m=importlib.util.module_from_spec(s);s.loader.exec_module(m)
+q=m.Persistent('@TRIAL_DIR@/manifest.json',m.IO())
+ROOT=m.Path('@OWNER_DIR@')
+
+import signal,subprocess,time,uuid,importlib.util
+STOP=False
+RECOVERING=False
+RUNTIME=m.Path('@RUNTIME_DIR@')
+
+def uptime():return float(m.Path('/proc/uptime').read_text().split()[0])
+def stop(*args):
+ global STOP
+ STOP=True
+
+def record(name,data):
+ temp=ROOT/(name+'.new');temp.write_text(json.dumps(data));os.chmod(temp,0o600)
+ with temp.open('rb') as f:os.fsync(f.fileno())
+ os.replace(temp,ROOT/(name+'.json'))
+ fd=os.open(ROOT,os.O_RDONLY|os.O_DIRECTORY)
+ try:os.fsync(fd)
+ finally:os.close(fd)
+
+def live_sample(controller,adapter):
+ controller.auto_receipt()
+ active=controller.io.run(['systemctl','is-active',*[n+'.service' for n in m.PROTECTED]])
+ m.require(active.splitlines()==['active']*len(m.PROTECTED),'protected service inactive')
+ for unit,expected in adapter.units.items():
+  current=adapter.properties(unit)
+  m.require(current['ActiveState']=='active' and current['InvocationID']==expected['InvocationID'],'owned display session changed')
+ return controller.sample()
+
+def stamp(data,nonce,now):
+ m.require(data['boot_id']==q.boot and data['nonce']==nonce,'foreign display heartbeat')
+ value=data['uptime'];m.require(type(value) in (int,float) and 0<=value<=now+1,'invalid display heartbeat clock')
+ return value
+
+def worker(nonce):
+ def interrupted(*args):raise InterruptedError('owned display stop')
+ for sig in (signal.SIGTERM,signal.SIGINT):signal.signal(sig,interrupted)
+ spec=importlib.util.spec_from_file_location('persistent_display',str(m.Path(q.directory)/'@LCD_NAMESPACE@-control.py'));display=importlib.util.module_from_spec(spec);spec.loader.exec_module(display);io=display.IO(str(m.Path(q.directory)/'manifest.json'));transaction=display.Handover(io);errors=[]
+ def pulse(phase,sample=None):
+  data={'boot_id':q.boot,'nonce':nonce,'pid':os.getpid(),'uptime':uptime(),'phase':phase,'sample':sample};temp=RUNTIME/'persistent-health.new';temp.write_text(json.dumps(data));os.chmod(temp,0o600);os.replace(temp,RUNTIME/'persistent-health.json')
+ with io.lock():
+  try:
+   pulse('entering');transaction.enter();pulse('desktop');last_full=uptime()
+   while True:
+    sample=live_sample(q,io);pulse('desktop',sample)
+    if uptime()-last_full>=600:io.verify();last_full=uptime()
+    time.sleep(10)
+  except InterruptedError:pass
+  except BaseException as failure:errors.append(failure)
+  finally:
+   try:
+    if transaction.initial is not None:pulse('returning');transaction.restore();pulse('console')
+   except BaseException as recovery:errors.append(recovery)
+ if errors:raise BaseExceptionGroup('persistent display or checked return failed',errors)
+
+def restart_handoff(run=subprocess.run,popen=subprocess.Popen):
+ cmd=['/usr/bin/busctl','--system','set-property','org.freedesktop.systemd1','/org/freedesktop/systemd1','org.freedesktop.systemd1.Manager','RuntimeWatchdogUSec','t']
+ run(cmd+['0'],check=True,capture_output=True,timeout=6)
+ try:return popen(['/run/busybox','watchdog','-F','-T','20','-t','60','/dev/watchdog0'])
+ except BaseException:
+  run(cmd+['20000000'],check=True,capture_output=True,timeout=6);raise
+
+def emergency_reset(reason,nonce):
+ global RECOVERING
+ m.require(not RECOVERING,'recovery already attempted; no retry')
+ stamp(json.loads((RUNTIME/'persistent-health.json').read_text()),nonce,uptime())
+ RECOVERING=True
+ m.require(hashlib.sha256(m.Path('/run/busybox').read_bytes()).hexdigest()=='@BUSYBOX_SHA256@','unqualified restart helper')
+ q.save('policy',mode='disabled',reason=reason)
+ q.restore(receipt=False)
+ record('hardware-recovery',{'boot_id':q.boot,'reason':reason,'baseline_sha256':m.digest(q.current())})
+ child=restart_handoff();child.wait(timeout=35)
+ raise RuntimeError('hardware expiry did not reset within its exercised bound')
+
+def main():
+ if len(sys.argv)==3 and sys.argv[1]=='--child':worker(sys.argv[2]);return
+ if len(sys.argv)==2 and sys.argv[1]=='--self-test':
+  calls=[]
+  def run(argv,**kwargs):calls.append(argv)
+  def spawn(argv,**kwargs):calls.append(argv);return 'ok'
+  assert restart_handoff(run,spawn)=='ok' and calls[0][-1]=='0' and calls[1][-1]=='/dev/watchdog0'
+  print('PASS: unchanged exercised watchdog handoff');return
+ for sig in (signal.SIGTERM,signal.SIGINT):signal.signal(sig,stop)
+ q.io.secure(str(ROOT/'enabled.json'),private=True);enabled=json.loads((ROOT/'enabled.json').read_text());m.require(q.policy()=='enabled' and enabled['accepted_soak_sha256']==q.state('policy')['accepted_soak_sha256'],'persistent display not approved')
+ for path,digest in json.loads((ROOT/'material.json').read_text()).items():q.io.secure(path);m.require(hashlib.sha256(m.Path(path).read_bytes()).hexdigest()==digest,'persistent material changed')
+ ready_by=uptime()+300
+ while not STOP:
+  props=q.io.run(['systemctl','show','mainline-default.service','-p','ActiveState','-p','Result','-p','ExecMainStartTimestampMonotonic'])
+  if 'ActiveState=inactive' in props and 'Result=success' in props and int(dict(v.split('=',1)for v in props.splitlines())['ExecMainStartTimestampMonotonic'])>0:break
+  m.require(uptime()<ready_by and 'ActiveState=failed' not in props,'healthy boot not completed');time.sleep(1)
+ if STOP:return
+ m.require(q.io.run(['busctl','get-property','org.freedesktop.systemd1','/org/freedesktop/systemd1','org.freedesktop.systemd1.Manager','RuntimeWatchdogUSec'])=='t 20000000','unexpected automatic restart timer mode');previous=json.loads((ROOT/'start.json').read_text()) if (ROOT/'start.json').exists() else None
+ returned=json.loads((ROOT/'stop.json').read_text()) if (ROOT/'stop.json').exists() else None
+ m.require(previous is None or (returned is not None and previous['boot_id']==returned['boot_id'] and previous['nonce']==returned['nonce']),'unclean previous display attempt; no automatic retry')
+ q.auto_receipt();q.health();q.healthy_selection();nonce=uuid.uuid4().hex;started=uptime();record('start',{'boot_id':q.boot,'nonce':nonce,'uptime':started});RUNTIME.mkdir(mode=0o755,exist_ok=True)
+ with (ROOT/'worker.stdout').open('ab') as out,(ROOT/'worker.stderr').open('ab') as err:
+  child=subprocess.Popen(['/usr/bin/python3','-B',__file__,'--child',nonce],stdout=out,stderr=err)
+  owned_seen=False
+  try:
+   while child.poll() is None and not STOP:
+    now=uptime();latest=started
+    try:
+     latest=stamp(json.loads((RUNTIME/'persistent-health.json').read_text()),nonce,now);owned_seen=True
+    except FileNotFoundError:pass
+    m.require(now-latest<=70,'display operation stopped reporting progress');time.sleep(2)
+   if STOP:
+    child.terminate()
+    try:rc=child.wait(timeout=25)
+    except subprocess.TimeoutExpired:emergency_reset('display stop blocked',nonce)
+    m.require(rc==0,'display stop did not complete checked return')
+   else:m.require(child.returncode==0,'persistent display worker failed')
+  except BaseException as failure:
+   record('failure',{'boot_id':q.boot,'error':repr(failure)})
+   if RECOVERING:raise
+   if child.poll() is None:
+    child.terminate()
+    try:child.wait(timeout=25)
+    except subprocess.TimeoutExpired:emergency_reset('display failure recovery blocked',nonce)
+   if not owned_seen:
+    try:stamp(json.loads((RUNTIME/'persistent-health.json').read_text()),nonce,uptime());owned_seen=True
+    except (FileNotFoundError,KeyError,ValueError,RuntimeError):pass
+   if not owned_seen:
+    record('refused',{'boot_id':q.boot,'reason':repr(failure),'owned_hardware_entry':False});return
+   q.finish();raise
+ record('stop',{'boot_id':q.boot,'uptime':uptime(),'checked_console_return':True,'nonce':nonce})
+
+if __name__=='__main__':main()

@@ -1,0 +1,104 @@
+/* Host test harness: real gate/header/adapters; pthread and parameter API seams. */
+#include <assert.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+#include <strings.h>
+
+struct mutex { pthread_mutex_t value; };
+#define __MUTEX_INITIALIZER(name) { .value = PTHREAD_MUTEX_INITIALIZER }
+static void mutex_lock(struct mutex *lock) { assert(!pthread_mutex_lock(&lock->value)); }
+static void mutex_unlock(struct mutex *lock) { assert(!pthread_mutex_unlock(&lock->value)); }
+static unsigned int warnings;
+#define WARN_ON(condition) ((condition) ? (++warnings, 1) : 0)
+struct kernel_param { void *arg; };
+struct kernel_param_ops {
+ int (*set)(const char *, const struct kernel_param *);
+ int (*get)(char *, const struct kernel_param *);
+};
+static int kstrtobool(const char *text, bool *value)
+{
+ if (!text) return -EINVAL;
+ if (!strcasecmp(text,"1") || !strcasecmp(text,"y") || !strcasecmp(text,"true")) *value=true;
+ else if (!strcasecmp(text,"0") || !strcasecmp(text,"n") || !strcasecmp(text,"false")) *value=false;
+ else return -EINVAL;
+ return 0;
+}
+static int param_get_bool(char *buffer, const struct kernel_param *parameter)
+{ return sprintf(buffer,"%c",*(bool *)parameter->arg ? 'Y':'N'); }
+
+/* PRODUCTION_HEADER */
+
+struct fb_info { int unused; };
+struct drm_device { int unused; };
+struct drm_file { int unused; };
+/* PRODUCTION_ADAPTERS */
+
+static void lifetime_cases(struct fb_handover_gate *gate)
+{
+ struct kernel_param parameter={.arg=gate}; char buffer[8];
+ assert(fb_handover_ops.get(buffer,&parameter)==1 && buffer[0]=='N');
+ assert(fb_handover_open(gate)==0);
+ assert(fb_handover_ops.set("1",&parameter)==-EBUSY);
+ assert(fb_handover_ops.get(buffer,&parameter)==1 && buffer[0]=='N');
+ /* A reference held outside a descriptor table still retains this open lifetime. */
+ assert(fb_handover_ops.set("1",&parameter)==-EBUSY);
+ fb_handover_close(gate);
+ assert(fb_handover_ops.set("1",&parameter)==0);
+ assert(fb_handover_open(gate)==-EBUSY);
+ assert(fb_handover_ops.set("invalid",&parameter)==-EINVAL);
+ assert(fb_handover_ops.get(buffer,&parameter)==1 && buffer[0]=='Y');
+ assert(fb_handover_ops.set("0",&parameter)==0);
+ assert(fb_handover_open(gate)==0);
+ fb_handover_close(gate);
+}
+
+static void *client(void *argument)
+{
+ struct fb_handover_gate *gate=argument;
+ for (unsigned int i=0;i<100000;i++) {
+  int result=fb_handover_open(gate);
+  assert(result==0 || result==-EBUSY);
+  if (!result) fb_handover_close(gate);
+ }
+ return NULL;
+}
+
+static void concurrent_cases(struct fb_handover_gate *gate)
+{
+ pthread_t thread; struct kernel_param parameter={.arg=gate};
+ assert(!pthread_create(&thread,NULL,client,gate));
+ for (unsigned int i=0;i<100000;i++) {
+  int result=fb_handover_ops.set("1",&parameter);
+  assert(result==0 || result==-EBUSY);
+  if (!result) assert(fb_handover_open(gate)==-EBUSY);
+  assert(fb_handover_ops.set("0",&parameter)==0);
+ }
+ assert(!pthread_join(thread,NULL));
+ assert(gate->users==0 && !gate->blocked);
+}
+
+int main(void)
+{
+ lifetime_cases(&simplefb_clients);
+ lifetime_cases(&simpledrm_clients);
+ /* Kernel fbcon opens are not userspace files and remain available while sealed. */
+ struct kernel_param parameter={.arg=&simplefb_clients};
+ assert(fb_handover_ops.set("1",&parameter)==0);
+ assert(simplefb_user_open(NULL,0)==0);
+ assert(simplefb_user_release(NULL,0)==0);
+ assert(simplefb_user_open(NULL,1)==-EBUSY);
+ assert(simpledrm_user_open(NULL,NULL)==0); /* independent driver instance */
+ simpledrm_user_close(NULL,NULL);
+ assert(fb_handover_ops.set("0",&parameter)==0);
+ assert(simplefb_user_open(NULL,1)==0);
+ assert(fb_handover_ops.set("1",&parameter)==-EBUSY);
+ assert(simplefb_user_release(NULL,1)==0);
+ concurrent_cases(&simplefb_clients);
+ concurrent_cases(&simpledrm_clients);
+ assert(warnings==0);
+ puts("PASS: actual production gate and adapters; busy/freeze/reopen/independence/concurrency");
+ return 0;
+}

@@ -1,0 +1,14 @@
+[Unit]
+Description=Explicitly selected bounded owned accelerated-display transaction
+Requires=@LCD_NAMESPACE@-gpu-owned-test.service
+After=@LCD_NAMESPACE@-gpu-owned-test.service
+OnFailure=@LCD_NAMESPACE@-gpu-deadline.service
+ConditionKernelVersion=@KERNEL_RELEASE@
+[Service]
+Type=exec
+UMask=0077
+ExecStart=/usr/bin/python3 -B @TRIAL_DIR@/@LCD_NAMESPACE@-control.py @TRIAL_DIR@/manifest.json
+RuntimeMaxSec=360
+TimeoutStopSec=90
+KillMode=mixed
+Restart=no

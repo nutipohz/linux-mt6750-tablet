@@ -1,0 +1,320 @@
+#!/usr/bin/python3
+"""Bounded, owned simplefb/DRM transaction. No action on import.
+
+Runtime use is physical activation and needs separate operator authorisation.
+The kernel file-lifetime gates, not a /proc scan, exclude live client references.
+The GPU/recovery controller admits the cohort before this transaction starts.
+"""
+import contextlib
+import fcntl
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import stat
+import struct
+import subprocess
+import sys
+import time
+
+LEGACY, DISPLAY = 'simple-framebuffer', 'simpledrm-display'
+UNITS = ('@LCD_NAMESPACE@-seat.service', '@LCD_NAMESPACE@-session.service')
+RUNTIME = Path('@RUNTIME_DIR@')
+
+
+def require(value, message):
+    if not value:
+        raise RuntimeError(message)
+
+
+class Handover:
+    def __init__(self, io):
+        self.io = io
+        self.initial = None
+
+    def enter(self):
+        self.io.verify()
+        self.initial = self.io.snapshot()
+        require(self.initial['driver'] == LEGACY, 'foreign initial display owner')
+        try:
+            self.io.publish('starting')
+            self.io.block('simplefb', True)
+            self.io.load_display()
+            self.io.block('simpledrm', True)
+            self.io.override(DISPLAY)
+            self.io.unbind(LEGACY)
+            self.io.bind(DISPLAY)
+            self.io.check_display()
+            self.io.block('simpledrm', False)
+            self.io.start_session(self.initial['rotation'])
+            self.io.publish('desktop')
+        except BaseException as error:
+            try:
+                self.restore()
+            except BaseException as recovery:
+                raise BaseExceptionGroup('display entry and console return failed', [error, recovery])
+            raise
+
+    def restore(self):
+        require(self.initial is not None, 'no owned display transaction')
+        self.io.publish('returning')
+        try:
+            self.io.stop_session()
+            driver = self.io.driver()
+            require(driver in (None, LEGACY, DISPLAY), 'foreign display binding; no unbind')
+            if self.io.display_loaded():
+                # EBUSY leaves the binding intact, including hidden file/VMA references.
+                self.io.block('simpledrm', True)
+            if driver == DISPLAY:
+                self.io.override(LEGACY)
+                self.io.unbind(DISPLAY)
+                driver = None
+            if driver is None:
+                self.io.override(LEGACY)
+                self.io.bind(LEGACY)
+            self.io.check_console()
+            self.io.restore_console(self.initial)
+            self.io.override(self.initial['override'])
+            self.io.block('simplefb', False)
+            self.io.verify()
+            self.io.clear_owner()
+        except BaseException:
+            self.io.publish('failed')
+            raise
+
+
+class IO:
+    """Real bounded Linux operations. Offline tests replace this boundary only."""
+    def __init__(self, manifest):
+        self.secure(manifest)
+        self.manifest = Path(manifest)
+        self.m = json.loads(self.manifest.read_text())
+        self.directory = self.manifest.parent
+        self.platform = None
+        self.tty = None
+        self.units = {}
+        self.output = None
+        self.environment = dict(os.environ, XDG_RUNTIME_DIR=str(RUNTIME/'wayland'), WAYLAND_DISPLAY='wayland-0', GDK_BACKEND='wayland')
+        self.environment.pop('DISPLAY', None)
+
+    @staticmethod
+    def secure(path):
+        p = Path(path)
+        for item in (p, *p.parents):
+            info = item.lstat()
+            require(not stat.S_ISLNK(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022, 'untrusted control material: '+str(item))
+        require(p.is_file(), 'control material is not regular')
+
+    def run(self, argv, timeout=20, wayland=False):
+        env = dict(self.environment if wayland else os.environ, PATH='/usr/sbin:/usr/bin:/sbin:/bin', LC_ALL='C')
+        for name in ('PYTHONHOME', 'PYTHONPATH', 'LD_PRELOAD'):
+            env.pop(name, None)
+        return subprocess.run(argv, check=True, capture_output=True, text=True, timeout=timeout, env=env).stdout.strip()
+
+    def verify(self):
+        command = ['/usr/bin/python3', str(self.directory/'persistent-control.py'), str(self.manifest), 'health']
+        self.run(command, timeout=45)
+        expected = self.m['candidate']
+        require([os.uname().release, os.uname().version] == expected[:2], 'wrong display cohort kernel')
+        require(hashlib.sha256(gzip.decompress(Path('/proc/config.gz').read_bytes())).hexdigest() == expected[2], 'wrong display cohort config')
+
+    @contextlib.contextmanager
+    def lock(self):
+        RUNTIME.mkdir(mode=0o755, exist_ok=True)
+        info = RUNTIME.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022, 'foreign runtime directory')
+        require(not os.path.lexists(RUNTIME/'owner.json'), 'existing or stale display owner; explicit recovery required')
+        fd = os.open(RUNTIME/'transaction.lock', os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW, 0o600)
+        try:
+            require(os.fstat(fd).st_uid == 0 and not os.fstat(fd).st_mode & 0o077, 'foreign transaction lock')
+            fcntl.flock(fd, fcntl.LOCK_EX|fcntl.LOCK_NB)
+            self.tty = os.open('/dev/tty1', os.O_RDWR|os.O_NOCTTY)
+            try:
+                fcntl.flock(self.tty, fcntl.LOCK_EX|fcntl.LOCK_NB)
+                yield
+            finally:
+                os.close(self.tty)
+                self.tty = None
+        finally:
+            os.close(fd)
+
+    def driver(self):
+        link = self.platform/'driver'
+        return link.resolve(strict=True).name if link.is_symlink() else None
+
+    def snapshot(self):
+        self.platform = Path('/sys/class/graphics/fb0/device').resolve(strict=True)
+        require(str(self.platform).startswith('/sys/devices/platform/'), 'foreign framebuffer bus')
+        require((self.platform/'of_node/compatible').read_bytes() == b'simple-framebuffer\0', 'foreign framebuffer compatible')
+        self.check_console()
+        require(Path('/sys/class/tty/tty0/active').read_text().strip() == 'tty1', 'initial VT is not tty1')
+        require(struct.unpack('i', fcntl.ioctl(self.tty, 0x4B3B, b'\0'*4))[0] == 0, 'console already in graphics mode')
+        require((Path('/sys/module/simplefb/parameters/handover_blocked')).read_text().strip() == 'N', 'unowned framebuffer block')
+        require(not self.display_loaded(), 'display module already loaded; fresh transaction required')
+        for unit in UNITS:
+            require(self.properties(unit)['ActiveState'] == 'inactive', 'owned session unit is already active')
+        for name in ('autovt@tty2.service', 'getty@tty2.service'):
+            props = self.properties(name)
+            require(props['LoadState'] == 'masked' and props['ActiveState'] == 'inactive', 'candidate-only VT2 exclusion absent')
+        value = (self.platform/'driver_override').read_text().strip()
+        require(value in ('', '(null)'), 'foreign driver override')
+        return dict(driver=self.driver(), override='', rotation=int(Path('/sys/class/graphics/fbcon/rotate').read_text()))
+
+    def block(self, name, blocked):
+        path = Path('/sys/module')/name/'parameters/handover_blocked'
+        path.write_text('1' if blocked else '0')
+        require(path.read_text().strip() == ('Y' if blocked else 'N'), 'file-lifetime gate readback')
+
+    def display_loaded(self):
+        return Path('/sys/module/simpledrm').exists()
+
+    def load_display(self):
+        for item in self.m['display_modules']:
+            name, path = item['name'], Path(item['path'])
+            self.secure(path)
+            require(hashlib.sha256(path.read_bytes()).hexdigest() == item['sha256'], 'display module bytes')
+            if not (Path('/sys/module')/name).exists():
+                self.run(['/usr/sbin/insmod', str(path)])
+            for note, expected in item['notes'].items():
+                require(hashlib.sha256((Path('/sys/module')/name/'notes'/note).read_bytes()).hexdigest() == expected, 'display module note identity')
+
+    def override(self, value):
+        (self.platform/'driver_override').write_text(value+'\n')
+        require((self.platform/'driver_override').read_text().strip() in (value, '(null)' if not value else value), 'driver override readback')
+
+    def unbind(self, driver):
+        require(self.driver() == driver, 'binding changed before unbind')
+        (Path('/sys/bus/platform/drivers')/driver/'unbind').write_text(self.platform.name)
+        require(self.driver() is None, 'unbind readback')
+
+    def bind(self, driver):
+        require(self.driver() is None, 'device not unbound')
+        (Path('/sys/bus/platform/drivers')/driver/'bind').write_text(self.platform.name)
+        require(self.driver() == driver, 'bind readback')
+
+    def check_console(self):
+        require(self.driver() == LEGACY, 'console framebuffer owner')
+        for name, expected in (('virtual_size','800,1280'), ('stride','3200'), ('bits_per_pixel','32')):
+            require(Path('/sys/class/graphics/fb0', name).read_text().strip() == expected, 'console framebuffer geometry: '+name)
+
+    def check_display(self):
+        require(self.driver() == DISPLAY and not Path('/dev/fb0').exists(), 'exclusive DRM owner without legacy fbdev aliases')
+
+    def graphics(self, enabled):
+        fcntl.ioctl(self.tty, 0x4B3A, int(enabled))
+
+    def properties(self, unit):
+        text = self.run(['systemctl','show',unit,'-p','LoadState','-p','ActiveState','-p','InvocationID','-p','ExecMainStartTimestampMonotonic','-p','MainPID','-p','ControlPID','-p','ControlGroup','-p','FragmentPath','-p','Result','-p','ExecMainCode','-p','ExecMainStatus'])
+        return dict(line.split('=',1)for line in text.splitlines())
+
+    def start_session(self, rotation):
+        cards = [p for p in Path('/sys/class/drm').glob('card[0-9]*') if re.fullmatch('card[0-9]+',p.name) and (p/'device').resolve() == self.platform]
+        render = [p for p in Path('/sys/class/drm').glob('renderD[0-9]*') if (p/'device/driver').resolve().name == 'panfrost']
+        require(len(cards) == len(render) == 1, 'exclusive display and Panfrost render nodes')
+        values = dict(WLR_DRM_DEVICES='/dev/dri/'+cards[0].name, WLR_RENDER_DRM_DEVICE='/dev/dri/'+render[0].name, WLR_RENDERER='gles2')
+        (RUNTIME/'session.env').write_text(''.join(k+'='+v+'\n'for k,v in values.items()))
+        (RUNTIME/'rotation').write_text(str(rotation))
+        self.run(['/run/busybox','chvt','2'])
+        self.graphics(True)
+        for unit in UNITS:
+            before = self.properties(unit)
+            require(before['ActiveState'] == 'inactive', 'session changed before owned start')
+            try:
+                self.run(['systemctl','start',unit])
+            finally:
+                # A failed start still owns its new invocation and needs rollback.
+                props = self.properties(unit)
+                if re.fullmatch('[a-f0-9]{32}', props['InvocationID']) and props['InvocationID'] != before['InvocationID']:
+                    self.units[unit] = props
+            require(props['ActiveState'] == 'active' and re.fullmatch('[a-f0-9]{32}',props['InvocationID']), 'session startup identity')
+            require(unit in self.units, 'new session invocation not observed')
+            if unit == UNITS[0]:
+                self.wait_socket(RUNTIME/'seat/seatd.sock')
+        self.wait_socket(RUNTIME/'wayland/wayland-0')
+        rows = json.loads(self.run([str(self.directory/'controls/bin/wlr-randr'),'--json'], wayland=True))
+        require(len(rows) == 1, 'expected one display output')
+        self.output = rows[0]['name']
+        require(re.fullmatch('[A-Za-z0-9_-]+', self.output), 'foreign output name')
+        self.run([str(self.directory/'controls/bin/wlr-randr'),'--output',self.output,'--transform',('normal','90','180','270')[rotation]],wayland=True)
+        if int(Path('/sys/class/backlight/backlight/brightness').read_text()) == 0:
+            self.run([str(self.directory/'controls/bin/wlopm'),'--off',self.output],wayland=True)
+
+    def wait_socket(self, socket):
+        until = time.monotonic()+12
+        while not socket.exists() and time.monotonic() < until:
+            require(all(self.properties(unit)['InvocationID'] == props['InvocationID'] for unit,props in self.units.items()), 'session changed during startup')
+            time.sleep(.1)
+        require(socket.is_socket(), 'owned session socket not ready: '+str(socket))
+
+    def stop_session(self):
+        for unit in reversed(UNITS):
+            current = self.properties(unit)
+            if unit in self.units:
+                old = self.units[unit]
+                require(current['InvocationID'] == old['InvocationID'] and (old['ExecMainStartTimestampMonotonic'] == '0' or current['ExecMainStartTimestampMonotonic'] == old['ExecMainStartTimestampMonotonic']), 'foreign session invocation; no stop')
+                self.run(['systemctl','stop',unit])
+                stopped = self.properties(unit)
+                if stopped['ActiveState'] == 'failed':
+                    fragment = '/etc/systemd/system/'+unit
+                    require(stopped['InvocationID'] == old['InvocationID'] and stopped['MainPID'] == stopped['ControlPID'] == '0' and stopped['FragmentPath'] == fragment, 'foreign or busy failed session; no reset')
+                    self.secure(fragment)
+                    require(hashlib.sha256(Path(fragment).read_bytes()).hexdigest() == self.m['files'][fragment]['sha256'], 'failed session fragment bytes')
+                    group = stopped['ControlGroup']
+                    if group:
+                        require(group == '/system.slice/'+unit, 'foreign session cgroup')
+                        events = dict(line.split() for line in Path('/sys/fs/cgroup'+group+'/cgroup.events').read_text().splitlines())
+                        require(events.get('populated') == '0', 'failed session cgroup still populated')
+                    evidence = RUNTIME/(unit+'.'+old['InvocationID']+'.failure.json')
+                    fd = os.open(evidence,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+                    with os.fdopen(fd,'w') as stream:
+                        json.dump(dict(unit=unit,state=stopped),stream);stream.flush();os.fsync(stream.fileno())
+                    self.run(['systemctl','reset-failed',unit])
+                require(self.properties(unit)['ActiveState'] == 'inactive', 'session did not stop')
+            else:
+                require(current['ActiveState'] == 'inactive', 'foreign session already running; no stop')
+
+    def restore_console(self, initial):
+        active = Path('/sys/class/tty/tty0/active').read_text().strip()
+        require(active in ('tty1','tty2'), 'foreign active VT; no switch')
+        rotation = int((RUNTIME/'rotation').read_text()) if (RUNTIME/'rotation').exists() else initial['rotation']
+        Path('/sys/class/graphics/fbcon/rotate_all').write_text(str(rotation))
+        self.graphics(False)
+        self.run(['/run/busybox','chvt','1'])
+        require(Path('/sys/class/tty/tty0/active').read_text().strip() == 'tty1', 'console VT readback')
+
+    def publish(self, phase):
+        record = dict(boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(), pid=os.getpid(), start_ticks=Path('/proc/self/stat').read_text().rsplit(') ',1)[1].split()[19], phase=phase, runtime=str(RUNTIME/'wayland'),socket='wayland-0',output=self.output)
+        temporary = RUNTIME/'owner.new'
+        fd = os.open(temporary,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+        with os.fdopen(fd,'w')as stream:
+            json.dump(record,stream);stream.flush();os.fsync(stream.fileno())
+        temporary.replace(RUNTIME/'owner.json')
+
+    def clear_owner(self):
+        (RUNTIME/'owner.json').unlink()
+
+
+def main():
+    require(len(sys.argv) == 2, 'MANIFEST; physical activation is separately authorised')
+    io = IO(sys.argv[1])
+    transaction = Handover(io)
+    def interrupted(signum, frame):
+        raise InterruptedError('signal '+str(signum))
+    signal.signal(signal.SIGTERM, interrupted)
+    signal.signal(signal.SIGINT, interrupted)
+    with io.lock():
+        transaction.enter()
+        try:
+            deadline = time.monotonic()+240
+            while time.monotonic() < deadline:
+                io.verify()
+                time.sleep(min(10,max(0,deadline-time.monotonic())))
+        finally:
+            transaction.restore()
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,669 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Private, single-trial control. No installation or hardware action on import.
+
+Runtime: trial-control.py MANIFEST {stage,early,admit,return,start,stop,cleanup} [wifi|fm|camera]
+Offline templates: trial-control.py MANIFEST render CAPTURE_ROOT OUTPUT_ROOT
+The parent supplies the FINAL private manifest; synthetic test manifests are not hardware evidence.
+"""
+import contextlib
+import fcntl
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import secrets
+import signal
+import stat
+import subprocess
+import sys
+
+SIZE = 16777216
+BASELINE = ['@BASELINE_RELEASE@', '@BASELINE_VERSION@', '@BASELINE_CONFIG_SHA256@']
+BACKUP_SHA = '@BASELINE_IMAGE_SHA256@'
+WIFI = ['mtk_btif_drv', 'mtk_stp_wmt_soc', 'mtk_stp_gps_soc', 'mtk_stp_bt_soc',
+        'mtk_wmt_wifi_soc', 'wlan_gen2']
+FM = ['soundcore', 'snd', 'snd_timer', 'snd_pcm', 'snd_soc_core',
+      'snd_soc_mt6755_tablet', 'mtk_fm_drv']
+SERVICES = ['ssh', 'openvpn-client@mediatek', 'mt6755-wifi', 'tablet-btbridge',
+            'bluetooth', 'opengps', 'gpsd', 'tablet-pwrkey', 'tablet-rotate',
+            'tablet-cpufreq', 'tablet-camera', 'tablet-fm']
+AUDIO = {'allow_playback': 'N', 'allow_capture': 'Y', 'legacy_quiesced': 'Y'}
+CAMERA = {'legacy_excluded': 'Y', 'allow_streaming': 'Y'}
+LINKS = {
+    '/etc/systemd/system/basic.target.requires/@LCD_NAMESPACE@-gpu-early.service': '../@LCD_NAMESPACE@-gpu-early.service',
+    '/etc/systemd/system/timers.target.wants/@LCD_NAMESPACE@-gpu-deadline.timer': '../@LCD_NAMESPACE@-gpu-deadline.timer',
+}
+CLEANUP = {'/etc/systemd/system/@LCD_NAMESPACE@-seat.service', '/etc/systemd/system/@LCD_NAMESPACE@-gpu-deadline.timer', '/etc/systemd/system/@LCD_NAMESPACE@-gpu-owned-test.service', '/etc/systemd/system/@LCD_NAMESPACE@-handover.service', '/etc/systemd/system/@LCD_NAMESPACE@-session.service', '/etc/modprobe.d/91-@LCD_NAMESPACE@.conf', '/etc/systemd/system/@LCD_NAMESPACE@-gpu-deadline.service', '/usr/lib/systemd/system-generators/@LCD_NAMESPACE@-bootstrap', '/etc/systemd/system/@LCD_NAMESPACE@-gpu-early.service', '/etc/systemd/system/@LCD_NAMESPACE@-policy.service'}
+SILENCE = ['python3', '-B', '-c', 'import runpy; n=runpy.run_path("/usr/local/bin/tablet-sentinel",run_name="fm_boot_check"); n["FM"](enabled=False).silent_preflight("idle")']
+
+
+def require(value, message):
+    if not value:
+        raise RuntimeError(message)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class IO:
+    """Real file and bounded command access; tests inject this boundary, not the control body."""
+    def path(self, path):
+        return Path(path)
+
+    def read(self, path):
+        return self.path(path).read_bytes()
+
+    def exists(self, path):
+        return self.path(path).exists()
+
+    def secure(self, path, private=False):
+        p = self.path(path)
+        # Reject symlinks in every ancestor (partition by-label is checked separately).
+        for item in [p, *p.parents]:
+            st = item.lstat()
+            require(not stat.S_ISLNK(st.st_mode), 'symlink: ' + str(item))
+            require(st.st_uid == 0 and not st.st_mode & 0o022, 'foreign/writable: ' + str(item))
+        require(stat.S_ISREG(p.stat().st_mode), 'not regular: ' + path)
+        if private:
+            require(not p.stat().st_mode & 0o077, 'not private: ' + path)
+
+    def run(self, argv, timeout=45):
+        environment = dict(os.environ, PATH='/usr/sbin:/usr/bin:/sbin:/bin', LC_ALL='C')
+        environment.pop('PYTHONPATH', None)
+        environment.pop('PYTHONHOME', None)
+        return subprocess.run(argv, check=True, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, timeout=timeout, env=environment).stdout.decode().strip()
+
+    def atomic(self, path, data):
+        p = self.path(path)
+        temporary = p.with_name(p.name + '.new-' + str(os.getpid()) + '-' + secrets.token_hex(8))
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        replaced = False
+        try:
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            self.replace(temporary, p)
+            replaced = True
+            self.sync_dir(p.parent)
+        except BaseException:
+            if replaced:
+                p.unlink()
+                self.sync_dir(p.parent)
+            raise
+        finally:
+            if temporary.exists():
+                temporary.unlink()
+
+    def replace(self, source, target):
+        os.replace(source, target)
+
+    def sync_dir(self, path):
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    @contextlib.contextmanager
+    def lock(self, path):
+        fd = os.open(self.path(path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield
+        finally:
+            os.close(fd)
+
+    def partition_identity(self, p):
+        st = self.path(p['path']).lstat()
+        require(stat.S_ISBLK(st.st_mode), 'partition not block device')
+        require([os.major(st.st_rdev), os.minor(st.st_rdev)] == p['device'], 'wrong device number')
+        require(os.path.realpath(p['label']) == p['path'], 'wrong recovery label target')
+        fields = dict(line.split('=', 1) for line in self.read(p['uevent']).decode().splitlines())
+        require(fields['PARTNAME'] == 'recovery', 'wrong partition name')
+        require(int(self.run(['blockdev', '--getsize64', p['path']])) == SIZE, 'wrong partition size')
+
+    def write_partition(self, path, data):
+        # Fixed full-image write; no shell pipeline, truncation, or prefix-only verification.
+        fd = os.open(self.path(path), os.O_WRONLY | os.O_NOFOLLOW)
+        try:
+            offset = 0
+            while offset < len(data):
+                count = os.pwrite(fd, data[offset:offset + 1048576], offset)
+                require(count > 0, 'short partition write')
+                offset += count
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def rtc(self, value):
+        self.path('/sys/kernel/mt6755_pmic/boot_recovery').write_text(str(value) + '\n')
+
+    def remove(self, path):
+        self.path(path).unlink()
+        self.sync_dir(self.path(path).parent)
+
+
+class Trial:
+    def __init__(self, manifest_path, io):
+        self.io = io
+        io.secure(manifest_path, private=True)
+        self.raw = io.read(manifest_path)
+        self.m = json.loads(self.raw)
+        self.key = digest(self.raw)
+        self.directory = self.m['trial_dir']
+        self.partition = self.m['partition']['path']
+        self.boot = io.read('/proc/sys/kernel/random/boot_id').decode().strip()
+        require(self.m['baseline'] == BASELINE, 'baseline tuple not approved')
+        require(self.m['baseline_full_sha256'] == BACKUP_SHA, 'baseline backup not approved')
+        require(len(self.m['candidate']) == 3 and all(self.m['candidate']), 'final candidate tuple required')
+        require(self.m['candidate'] != BASELINE, 'candidate aliases baseline')
+        require(self.m['test_unit'] == '@LCD_NAMESPACE@-gpu-owned-test.service', 'unowned test cgroup')
+        require(self.m['deadline_seconds'] == 600, 'deadline not frozen at 600 seconds')
+        require(self.m['enabled_links'] == LINKS, 'mandatory durable enablement')
+        require(set(self.m['cleanup_files']) == CLEANUP, 'cleanup must cover exactly the owned trial overlay')
+        require(self.m['control_path'] in self.m['files'], 'control hash missing')
+        self.file(self.m['control_path'])
+        for name, record in self.m['candidate_modules'].items():
+            require(record['path'].startswith((self.m['connsys_dir'] + '/',
+                    '/lib/modules/' + self.m['candidate'][0] + '/',
+                    '/usr/lib/modules/' + self.m['candidate'][0] + '/', self.directory + '/')), 'baseline candidate module path')
+            require(record['path'] in self.m['files'], 'unhashed candidate module')
+            note = bytes.fromhex(record['note_hex'])
+            require(len(note) >= 16 and note[12:16] == b'GNU\0', 'not a GNU note: ' + name)
+        require(set(WIFI + FM + ['cfg80211', 'mt6750_camera']) <= self.m['candidate_modules'].keys(), 'incomplete module inventory')
+
+    def file(self, path):
+        record = self.m['files'][path]
+        self.io.secure(path)
+        require(digest(self.io.read(path)) == record['sha256'], 'file hash: ' + path)
+
+    def identity(self):
+        actual = [self.io.run(['uname', '-r']), self.io.run(['uname', '-v']),
+                  digest(gzip.decompress(self.io.read('/proc/config.gz')))]
+        if actual == self.m['baseline']:
+            return 'baseline'
+        require(actual == self.m['candidate'], 'unknown kernel tuple')
+        return 'candidate'
+
+    def state(self, name):
+        path = self.directory + '/' + name + '.json'
+        if not self.io.exists(path):
+            return None
+        self.io.secure(path, private=True)
+        result = json.loads(self.io.read(path))
+        require(result['manifest_sha256'] == self.key, 'foreign ledger')
+        return result
+
+    def save(self, name, **fields):
+        self.io.atomic(self.directory + '/' + name + '.json',
+                       (json.dumps(dict(manifest_sha256=self.key, boot_id=self.boot, **fields), sort_keys=True) + '\n').encode())
+
+    def originals(self):
+        # Original files may have captured uid=1000; compare exact metadata, never "fix" it.
+        for path, record in self.m['originals'].items():
+            p = self.io.path(path)
+            st = p.lstat()
+            require(stat.S_ISREG(st.st_mode), 'original not regular: ' + path)
+            require([st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)] == record['metadata'], 'original metadata: ' + path)
+            require(digest(self.io.read(path)) == record['sha256'], 'original changed: ' + path)
+
+    def material(self):
+        self.originals()
+        for path in self.m['files']:
+            self.file(path)
+        for path in self.m['enabled_links']:
+            require(self.io.path(path).is_symlink() and os.readlink(self.io.path(path)) == self.m['enabled_links'][path], 'timer/early enablement changed')
+        self.io.partition_identity(self.m['partition'])
+        self.io.secure(self.m['baseline_backup'], private=True)
+        self.io.secure(self.m['candidate_image'], private=True)
+        require(self.io.run(['/usr/local/sbin/tablet-bcb', 'get']) == 'mainline-trying', 'unexpected BCB')
+        backup = self.io.read(self.m['baseline_backup'])
+        require(len(backup) == SIZE and digest(backup) == self.m['baseline_full_sha256'], 'bad full backup')
+        image = self.io.read(self.m['candidate_image'])
+        require(0 < len(image) <= SIZE and digest(image) == self.m['candidate_image_sha256'], 'bad candidate image')
+        require(len(image) == self.m['candidate_image_size'], 'candidate size')
+        full = image + backup[len(image):]
+        require(digest(full) == self.m['candidate_full_sha256'], 'candidate full hash/tail')
+        return backup, full
+
+    def current(self):
+        data = self.io.read(self.partition)
+        require(len(data) == SIZE, 'short full partition read')
+        return data
+
+    def readonly(self):
+        require(self.io.run(['blockdev', '--getro', self.partition]) == '1', 'partition writable')
+
+    def write(self, data):
+        try:
+            self.io.run(['blockdev', '--setrw', self.partition])
+            self.io.write_partition(self.partition, data)
+        finally:
+            try:
+                self.io.run(['blockdev', '--setro', self.partition])
+            except BaseException:
+                # A failed protection command is never success, even if a second attempt works.
+                self.io.run(['blockdev', '--setro', self.partition])
+                self.readonly()
+                raise
+            self.readonly()
+        self.io.run(['blockdev', '--flushbufs', self.partition])
+        require(self.current() == data, 'full readback mismatch')
+
+    def timer_scheduled(self):
+        require(self.io.run(['systemctl', 'is-active', '@LCD_NAMESPACE@-gpu-deadline.timer']) == 'active', 'deadline inactive')
+        # Peer mode needs neither the system bus socket nor its Hello handshake before basic.target.
+        bus = ['dbus-send', '--peer=unix:path=/run/systemd/private', '--print-reply',
+               '--dest=org.freedesktop.systemd1',
+               '/org/freedesktop/systemd1/unit/@DBUS_NAMESPACE@_2dgpu_2ddeadline_2etimer',
+               'org.freedesktop.DBus.Properties.Get', 'string:org.freedesktop.systemd1.Timer']
+        reply = self.io.run([*bus, 'string:NextElapseUSecMonotonic']).split('\n', 1)
+        require(len(reply) == 2 and reply[0].startswith('method return '), 'invalid timer reply')
+        next_usec = re.fullmatch(r'\s*variant\s+uint64\s+([0-9]+)\s*', reply[1])
+        require(next_usec and 600000000 <= int(next_usec[1]) <= 601000000,
+                'deadline extended or unscheduled')
+        reply = self.io.run([*bus, 'string:TimersMonotonic']).split('\n', 1)
+        require(len(reply) == 2 and reply[0].startswith('method return '), 'invalid timer reply')
+        schedule = re.fullmatch(r'\s*variant\s+array\s+\[\s*struct\s+\{\s*string\s+"OnBootUSec"\s+'
+                                r'uint64\s+600000000\s+uint64\s+([0-9]+)\s*\}\s*\]\s*', reply[1])
+        require(schedule and int(schedule[1]) == int(next_usec[1]), 'wrong timer base')
+
+    def arm(self):
+        require(self.io.run(['/usr/local/sbin/tablet-bcb', 'get']) == 'mainline-trying', 'BCB changed')
+        try:
+            self.io.rtc(1)
+            require(self.io.read('/sys/kernel/mt6755_pmic/boot_recovery').strip() == b'1', 'RTC readback')
+        except BaseException:
+            self.io.rtc(0)
+            raise
+
+    def stage(self):
+        require(self.identity() == 'baseline', 'stage only on exact baseline')
+        with self.io.lock(self.directory + '/transaction.lock'):
+            baseline, candidate = self.material()
+            require(self.state('flash-intent') is None, 'trial already staged; no automatic retrial')
+            require(self.current() == baseline, 'current baseline full hash/tail')
+            self.readonly()
+            self.io.run(['systemctl', 'is-enabled', '@LCD_NAMESPACE@-gpu-deadline.timer'])
+            self.io.run(['systemctl', 'is-enabled', '@LCD_NAMESPACE@-gpu-early.service'])
+            self.io.run(['systemd-analyze', 'verify', 'basic.target', 'multi-user.target', 'timers.target',
+                         '@LCD_NAMESPACE@-gpu-early.service', '@LCD_NAMESPACE@-gpu-deadline.timer',
+                         'mt6755-wifi.service', 'tablet-camera.service', 'tablet-fm.service', 'mainline-default.service'])
+            if self.io.exists(self.directory + '/candidate-full.bin'):
+                self.io.secure(self.directory + '/candidate-full.bin', private=True)
+                require(self.io.read(self.directory + '/candidate-full.bin') == candidate, 'foreign staged full image')
+            else:
+                self.io.atomic(self.directory + '/candidate-full.bin', candidate)
+            require(self.io.read(self.directory + '/candidate-full.bin') == candidate, 'staging readback')
+            self.save('flash-intent', source_sha256=digest(baseline), target_sha256=digest(candidate))
+            try:
+                self.write(candidate)
+                self.save('flashed', full_sha256=digest(candidate))
+                self.arm()
+            except BaseException:
+                # Immediate checked restoration, including a partial/failed flash. Never reboot here.
+                try:
+                    self.io.rtc(0)
+                finally:
+                    self.write(baseline)
+                    self.save('flash-repaired', full_sha256=digest(baseline))
+                raise
+        return 'staged-and-read-back; reboot remains a parent-owned action'
+
+    @staticmethod
+    def interrupted(current, target, source):
+        # A single forward write can leave target prefix + source suffix; no arbitrary corruption.
+        cut = next((i for i, (a, b) in enumerate(zip(current, target)) if a != b), len(current))
+        return current[:cut] == target[:cut] and current[cut:] == source[cut:]
+
+    def restore(self):
+        baseline, candidate = self.material()
+        flash = self.state('flash-intent')
+        require(flash and flash['boot_id'] != self.boot, 'missing previous-boot flash intent')
+        require(flash['source_sha256'] == digest(baseline) and flash['target_sha256'] == digest(candidate), 'wrong flash intent')
+        intent = self.state('restore-intent')
+        current = self.current()
+        if current == baseline:
+            require(intent and intent['boot_id'] == self.boot, 'unowned already-baseline partition')
+        elif current != candidate:
+            require(intent and intent['boot_id'] == self.boot and self.interrupted(current, baseline, candidate), 'unknown current full hash/tail')
+        if not intent:
+            self.save('restore-intent', baseline_sha256=digest(baseline), candidate_sha256=digest(candidate))
+        else:
+            require(intent['boot_id'] == self.boot, 'stale restore intent')
+        if current != baseline:
+            self.write(baseline)
+        self.readonly()
+        require(self.current() == baseline, 'baseline full readback')
+        self.originals()
+        # Durable pre-arm readback evidence; admission only accepts the later completion receipt.
+        self.save('baseline-verified', baseline_sha256=digest(baseline), candidate_sha256=digest(candidate))
+        self.arm()
+        try:
+            self.save('early-receipt', baseline_sha256=digest(baseline), candidate_sha256=digest(candidate))
+        except BaseException:
+            self.io.rtc(0)
+            raise
+
+    def early(self):
+        if self.identity() == 'baseline':
+            return 'baseline: untouched'
+        with self.io.lock(self.directory + '/transaction.lock'):
+            self.timer_scheduled()
+            self.restore()
+        return 'baseline recovery restored; next-reset selection armed, not candidate-health evidence'
+
+    def admit(self):
+        if self.identity() == 'baseline':
+            self.originals()
+            return 'baseline'
+        receipt = self.state('early-receipt')
+        require(receipt and receipt['boot_id'] == self.boot, 'no current-boot early success')
+        require(receipt['baseline_sha256'] == self.m['baseline_full_sha256'] and
+                receipt['candidate_sha256'] == self.m['candidate_full_sha256'], 'wrong receipt hashes')
+        self.material()
+        self.readonly()
+        require(digest(self.current()) == self.m['baseline_full_sha256'], 'baseline recovery changed after restore')
+        require(self.io.read('/sys/kernel/mt6755_pmic/boot_recovery').strip() == b'1', 'RTC no longer armed')
+        return 'candidate'
+
+    def notes(self, names, branch, require_present=False):
+        records = self.m[branch + '_modules']
+        for name in names:
+            path = '/sys/module/' + name
+            present = self.io.exists(path)
+            require(present or not require_present, 'module missing: ' + name)
+            if present:
+                require(self.io.read(path + '/notes/.note.gnu.build-id').hex() == records[name]['note_hex'], 'resident note: ' + name)
+
+    def params(self, name, expected):
+        for key, value in expected.items():
+            require(self.io.read('/sys/module/' + name + '/parameters/' + key).decode().strip() == value, 'unsafe module parameter: ' + key)
+
+    def candidate_modules(self, names):
+        # Pre-pass covers ALL expected external/dependency notes, not only the next module.
+        self.notes(self.m['candidate_modules'], 'candidate')
+        for name in names:
+            record = self.m['candidate_modules'][name]
+            self.file(record['path'])
+            if not self.io.exists('/sys/module/' + name):
+                self.io.run(['insmod', record['path'], *record.get('options', [])])
+            self.notes([name], 'candidate', True)
+
+    def start(self, component):
+        branch = self.admit()
+        require(component in ['wifi', 'fm', 'camera'], 'unknown component')
+        if component in ['fm', 'camera']:
+            require(self.io.exists('/sys/kernel/mt6755_pmic/reg'), 'PMIC prerequisite missing')
+        if branch == 'baseline':
+            self.file(self.m['qualified_control'])
+            self.file(self.m['qualified_manifest'])
+            return self.io.run(['/usr/bin/python3', self.m['qualified_control'], self.m['qualified_manifest'], 'start', component], timeout=140)
+        self.notes(self.m['candidate_modules'], 'candidate')
+        if component == 'wifi':
+            self.file(self.m['wifi_up'])
+            self.io.run(['/bin/sh', self.m['wifi_up']], timeout=115)
+            # GPS/BT errors in original up.sh are deliberately nonfatal: enforce postconditions.
+            self.notes(WIFI, 'candidate', True)
+            require(self.io.exists('/sys/class/net/wlan0'), 'no wlan0')
+        elif component == 'fm':
+            with self.io.lock('/run/tablet-audio-hardware.lock'):
+                self.io.run(['systemctl', 'is-active', '--quiet', 'mt6755-wifi.service'])
+                self.notes(['mtk_stp_wmt_soc'], 'candidate', True)
+                self.io.run(['sha256sum', '--check', '--status', self.m['fm_sha_manifest']])
+                require(self.io.read(self.m['fm_modules_list']).decode() == self.module_list(FM), 'FM module list changed')
+                if self.io.exists('/sys/module/snd_soc_mt6755_tablet'):
+                    self.params('snd_soc_mt6755_tablet', AUDIO)
+                require(self.m['candidate_modules']['snd_soc_mt6755_tablet']['options'] ==
+                        ['legacy_quiesced=1', 'allow_capture=1', 'allow_playback=0'], 'unsafe FM options')
+                self.candidate_modules(FM)
+                self.params('snd_soc_mt6755_tablet', AUDIO)
+                self.io.run(SILENCE)
+            # tablet-audio takes the same nonblocking flock itself, as the original ExecStartPost did.
+            self.io.run(['/usr/local/sbin/tablet-audio', 'fm-check'])
+        else:
+            with self.io.lock('/run/lock/tablet-camera.lock'):
+                self.io.run(['sha256sum', '--check', '--status', self.m['camera_sha_manifest']])
+                require(self.m['candidate_modules']['mt6750_camera']['options'] ==
+                        ['legacy_excluded=1', 'allow_streaming=1'], 'unsafe camera options')
+                if self.io.exists('/sys/module/mt6750_camera'):
+                    self.params('mt6750_camera', CAMERA)
+                self.candidate_modules(self.m['camera_order'])
+                self.params('mt6750_camera', CAMERA)
+        return branch
+
+    def stop(self):
+        # Do not demand an early success receipt on shutdown; use the exact running tuple/note.
+        branch = self.identity()
+        if branch == 'baseline':
+            self.file(self.m['qualified_control'])
+            self.file(self.m['qualified_manifest'])
+            return self.io.run(['/usr/bin/python3', self.m['qualified_control'], self.m['qualified_manifest'], 'stop', 'camera'])
+        else:
+            with self.io.lock('/run/lock/tablet-camera.lock'):
+                self.file(self.m['camera_note'])
+                self.notes(['mt6750_camera'], 'candidate', True)
+                require(self.io.read(self.m['camera_note']).hex() == self.m['candidate_modules']['mt6750_camera']['note_hex'], 'camera stop metadata')
+                self.io.run(['/usr/sbin/rmmod', 'mt6750_camera'])
+
+    def finish(self):
+        if self.identity() == 'baseline':
+            return 'baseline: no mutation or reboot'
+        with self.io.lock(self.directory + '/transaction.lock'):
+            self.material()
+            # Only the fixed named test service, never all GPU users or the controller session.
+            self.io.run(['systemctl', 'stop', self.m['test_unit']], timeout=20)
+            require(self.io.run(['systemctl', 'show', self.m['test_unit'], '-p', 'ActiveState', '--value']) == 'inactive', 'owned test cgroup still active')
+            self.restore()
+            self.save('return-intent', baseline_sha256=self.m['baseline_full_sha256'])
+            self.io.run(['systemctl', 'reboot'])
+        return 'ordinary reboot requested'
+
+    def cleanup(self):
+        require(self.identity() == 'baseline', 'cleanup only after baseline return')
+        with self.io.lock(self.directory + '/transaction.lock'):
+            receipt = self.state('early-receipt')
+            require(receipt and receipt['boot_id'] != self.boot, 'baseline reboot not observed')
+            self.material()
+            self.readonly()
+            require(digest(self.current()) == self.m['baseline_full_sha256'], 'baseline recovery mismatch')
+            require(self.io.read('/sys/kernel/mt6755_pmic/boot_recovery').strip() == b'1', 'baseline RTC')
+            self.notes(self.m['baseline_modules'], 'baseline', True)
+            self.params('snd_soc_mt6755_tablet', AUDIO)
+            self.params('mt6750_camera', CAMERA)
+            for name in SERVICES:
+                self.io.run(['systemctl', 'is-active', '--quiet', name + '.service'])
+            require(not self.io.run(['systemctl', '--failed', '--no-legend', '--plain']), 'failed units present')
+            self.io.run(SILENCE)
+            # Validate every owned removal before removing any; keep versioned module/stop metadata.
+            for path in self.m['cleanup_files']:
+                self.file(path)
+            for path, target in self.m['enabled_links'].items():
+                require(self.io.path(path).is_symlink() and os.readlink(self.io.path(path)) == target, 'foreign enablement')
+            # Remove the Requires edges before reload; stopping the timer here stops basic/WiFi too.
+            for path in [*self.m['enabled_links'], *self.m['cleanup_files']]:
+                self.io.remove(path)
+            self.io.run(['systemctl', 'daemon-reload'])
+            timer = '@LCD_NAMESPACE@-gpu-deadline.timer'
+            status = dict(line.split('=', 1) for line in self.io.run([
+                'systemctl', 'show', timer, '-p', 'LoadState', '-p', 'ActiveState', '-p', 'RequiredBy']).splitlines())
+            require(status.get('LoadState') == 'not-found' and status.get('ActiveState') in ['failed', 'inactive']
+                    and status.get('RequiredBy') == '', 'owned deadline not an unrequired inactive/failed orphan')
+            if status['ActiveState'] == 'failed':
+                self.io.run(['systemctl', 'reset-failed', timer])
+            require(self.io.run(['systemctl', 'show', timer, '-p', 'ActiveState', '--value']) == 'inactive',
+                    'owned deadline not inactive after cleanup')
+            self.save('baseline-cleanup', removed=self.m['cleanup_files'])
+        return 'original base fragments effective again; parent still verifies network/framebuffer/share/watchdog'
+
+    def module_list(self, names):
+        return ''.join(' '.join([name, self.m['candidate_modules'][name]['path'],
+                                *self.m['candidate_modules'][name].get('options', [])]).rstrip() + '\n' for name in names)
+
+
+def render(m, capture, output):
+    """Generate only task-owned overlay files in a local directory, never install them."""
+    require(m['enabled_links'] == LINKS, 'mandatory durable enablement')
+    require(m['deadline_seconds'] == 600 and 1 <= m['test_seconds'] <= 90, 'unbounded test/deadline')
+    require(m['test_unit'] == '@LCD_NAMESPACE@-gpu-owned-test.service' and m['test_argv'][0].startswith('/'), 'owned test command required')
+    out = Path(output)
+    require(not out.exists(), 'output exists')
+    out.mkdir(parents=True, mode=0o700)
+    files = {}
+    control = m['control_path']
+    invocation = '/usr/bin/python3 -B ' + control + ' ' + m['manifest_path']
+    def add(path, text):
+        require(path.startswith('/') and '..' not in Path(path).parts, 'safe absolute generated path required')
+        require(path not in files, 'colliding generated path')
+        p = out / path.lstrip('/')
+        p.parent.mkdir(parents=True, exist_ok=True)
+        data = text.encode() if isinstance(text, str) else text
+        p.write_bytes(data)
+        p.chmod(0o600)
+        files[path] = digest(data)
+    add(control, Path(__file__).read_text())
+    up = (Path(capture) / 'root/connsys/up.sh').read_text()
+    require(digest(up.encode()) == 'd3b079c77c1997bacef2aad3cb8cbc32c53d62ef455576e3ff47370716206a6e', 'unreviewed original up.sh')
+    up = up.replace('cd /root/connsys || exit 1', 'cd ' + shlex.quote(m['connsys_dir']) + ' || exit 1')
+    up = up.replace('nohup ./mtk_stp_launcher ', 'nohup /root/connsys/mtk_stp_launcher ')
+    add(m['wifi_up'], up)
+    early = '@LCD_NAMESPACE@-gpu-early.service'
+    timer = '@LCD_NAMESPACE@-gpu-deadline.timer'
+    unitdir = '/etc/systemd/system/'
+    add(unitdir + early, f'''[Unit]
+Description=Single-trial full baseline recovery restoration (not health)
+DefaultDependencies=no
+Requires=local-fs.target {timer}
+After=local-fs.target {timer}
+Before=basic.target mt6755-wifi.service tablet-camera.service tablet-fm.service mainline-default.service shutdown.target
+Conflicts=shutdown.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+UMask=0077
+TimeoutStartSec=120
+ExecStart={invocation} early
+[Install]
+RequiredBy=basic.target
+''')
+    add(unitdir + timer, '''[Unit]
+Description=Independent non-extendable trial return deadline
+DefaultDependencies=no
+Before=basic.target @LCD_NAMESPACE@-gpu-early.service shutdown.target
+Conflicts=shutdown.target
+[Timer]
+OnBootSec=600s
+AccuracySec=1s
+RandomizedDelaySec=0
+Unit=@LCD_NAMESPACE@-gpu-deadline.service
+[Install]
+WantedBy=timers.target
+''')
+    add(unitdir + '@LCD_NAMESPACE@-gpu-deadline.service', f'''[Unit]
+Description=Checked ordinary return; no WMT/GPU unload
+DefaultDependencies=no
+Requires=local-fs.target
+After=local-fs.target
+StartLimitIntervalSec=infinity
+StartLimitBurst=2
+[Service]
+Type=oneshot
+UMask=0077
+TimeoutStartSec=120
+Restart=on-failure
+RestartSec=3s
+ExecStart={invocation} return
+''')
+    add(unitdir + m['test_unit'], f'''[Unit]
+Description=Only the parent-authorised bounded off-screen test cgroup
+Requires={early}
+After={early}
+[Service]
+Type=exec
+UMask=0077
+ExecStartPre={invocation} candidate-admit
+ExecStart={shlex.join(m['test_argv']).replace('%', '%%').replace('$', '$$')}
+RuntimeMaxSec={m['test_seconds']}
+TimeoutStopSec=10s
+KillMode=control-group
+''')
+    for name, component in [('mt6755-wifi', 'wifi'), ('tablet-camera', 'camera'), ('tablet-fm', 'fm')]:
+        # Empty Condition assignment resets every inherited Condition. Mandatory PMIC check lives in helper.
+        text = f'''[Unit]
+Requires={early}
+After={early}
+ConditionKernelVersion=
+[Service]
+ExecCondition=
+ExecStartPre=
+ExecStart=
+ExecStartPost=
+ExecStop=
+ExecStart={invocation} start {component}
+'''
+        if component == 'camera':
+            text += f'ExecStop={invocation} stop camera\n'
+        add(unitdir + name + '.service.d/90-panfrost-trial.conf', text)
+    add(unitdir + 'mainline-default.service.d/90-panfrost-trial.conf', f'''[Unit]
+Requires={early}
+After={early}
+[Service]
+ExecStartPre={invocation} admit
+''')
+    # blacklist affects alias autoload only; explicit baseline modprobe/insmod remains usable.
+    modules = sorted(set(['panfrost', *m['candidate_modules']]))
+    add('/etc/modprobe.d/90-panfrost-trial.conf', ''.join('blacklist ' + name + '\n' for name in modules))
+    add(m['fm_modules_list'], ''.join(' '.join([name, m['candidate_modules'][name]['path'],
+        *m['candidate_modules'][name].get('options', [])]).rstrip() + '\n' for name in FM))
+    add(m['camera_note'], bytes.fromhex(m['candidate_modules']['mt6750_camera']['note_hex']))
+    hashes = {p: v['sha256'] for p, v in m['files'].items()
+              if p not in [m['fm_sha_manifest'], m['camera_sha_manifest']]}
+    hashes.update({p: v['sha256'] for p, v in m['originals'].items()})
+    hashes.update(files)
+    checks = ''.join(h + '  ' + p + '\n' for p, h in sorted(hashes.items()))
+    add(m['fm_sha_manifest'], checks)
+    add(m['camera_sha_manifest'], checks)
+    for path, target in m['enabled_links'].items():
+        p = out / path.lstrip('/')
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.symlink_to(target)
+    (out / 'GENERATED-HASHES.json').write_text(json.dumps(files, indent=2) + '\n')
+    return files
+
+
+def main(argv):
+    if len(argv) >= 3 and argv[2] == 'render':
+        require(len(argv) == 5, 'render requires captured-root and output-root')
+        print(json.dumps(render(json.loads(Path(argv[1]).read_bytes()), argv[3], argv[4]), indent=2))
+        return
+    require(len(argv) in [3, 4], 'manifest and action required')
+    def interrupted(signum, frame):
+        raise InterruptedError('signal ' + str(signum))
+    signal.signal(signal.SIGTERM, interrupted)
+    signal.signal(signal.SIGINT, interrupted)
+    t = Trial(argv[1], IO())
+    action = argv[2]
+    if action == 'candidate-admit':
+        require(t.admit() == 'candidate', 'test is candidate-only')
+        result = 'candidate'
+    elif action == 'start':
+        result = t.start(argv[3])
+    elif action == 'stop':
+        require(argv[3] == 'camera', 'only ordinary camera stop is owned')
+        result = t.stop()
+    else:
+        require(action in ['stage', 'early', 'admit', 'return', 'cleanup'], 'unknown action')
+        result = {'stage': t.stage, 'early': t.early, 'admit': t.admit,
+                  'return': t.finish, 'cleanup': t.cleanup}[action]()
+    print(result)
+
+
+if __name__ == '__main__':
+    main(sys.argv)

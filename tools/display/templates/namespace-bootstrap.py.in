@@ -1,0 +1,99 @@
+#!/usr/bin/python3
+"""Kernel-pinned generator and early modprobe policy, prepared offline only.
+
+Generation writes only the output directory supplied by systemd. The separately
+ordered policy action writes /run/modprobe.d before udev starts, only on the
+exact candidate. On the qualified fallback kernel this generator emits nothing.
+"""
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import stat
+import sys
+
+SPEC = Path('@TRIAL_DIR@/boot-bindings.json')
+
+
+def secure(path):
+    for item in (Path(path), *Path(path).parents):
+        info = item.lstat()
+        if stat.S_ISLNK(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise RuntimeError('Untrusted bootstrap input: '+str(item))
+
+
+def identity():
+    return [os.uname().release, os.uname().version,
+            hashlib.sha256(gzip.decompress(Path('/proc/config.gz').read_bytes())).hexdigest()]
+
+
+def relative(name):
+    path = PurePosixPath(name)
+    if path.is_absolute() or '..' in path.parts or not path.parts:
+        raise ValueError('Unsafe generated unit path')
+    return path
+
+
+def write_exclusive(path, data, mode=0o644):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+    fd = os.open(path, os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW, mode)
+    with os.fdopen(fd, 'wb') as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def generate(spec, actual, output):
+    if actual != spec['candidate']:
+        return []
+    root = Path(output)
+    emitted = []
+    for name, text in spec['generated_units'].items():
+        destination = root / relative(name)
+        write_exclusive(destination, text.encode())
+        emitted.append(name)
+    for name, target in spec['generated_links'].items():
+        if target != '/dev/null':
+            raise ValueError('Only the owned VT2 exclusion masks are generated links')
+        destination = root / relative(name)
+        destination.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+        destination.symlink_to(target)
+        emitted.append(name)
+    return emitted
+
+
+def policy(spec, actual):
+    if actual != spec['candidate']:
+        raise RuntimeError('Early display policy requires the exact candidate')
+    record = spec['modprobe_policy']
+    path = Path(record['path'])
+    if path != Path('/run/modprobe.d/99-@LCD_NAMESPACE@.conf'):
+        raise RuntimeError('Foreign runtime modprobe policy destination')
+    data = record['content'].encode()
+    if os.path.lexists(path):
+        secure(path)
+        if not path.is_file() or path.read_bytes() != data:
+            raise RuntimeError('Foreign existing runtime modprobe policy')
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+        secure(path.parent)
+        write_exclusive(path, data)
+    if path.read_bytes() != data:
+        raise RuntimeError('Runtime modprobe policy readback failed')
+
+
+def main():
+    secure(SPEC)
+    spec = json.loads(SPEC.read_text())
+    if len(sys.argv) == 2 and sys.argv[1] == 'policy':
+        policy(spec, identity())
+    elif len(sys.argv) in (1, 4):
+        output = sys.argv[1] if len(sys.argv) == 4 else '/run/systemd/generator'
+        generate(spec, identity(), output)
+    else:
+        raise RuntimeError('generator [normal early late] or policy')
+
+
+if __name__ == '__main__':
+    main()

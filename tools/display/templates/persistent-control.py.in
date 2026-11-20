@@ -1,0 +1,508 @@
+#!/usr/bin/env python3
+"""Private OFFLINE-prepared extension of the unchanged qualified recovery controller.
+No hardware action on import. Same owned units; no daemon, kernel or PM changes.
+"""
+import base64
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import stat
+import sys
+import time
+import xml.etree.ElementTree as ET
+
+spec = importlib.util.spec_from_file_location('recovery', Path(__file__).with_name('trial-control.py'))
+base = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(base)
+require, digest = base.require, base.digest
+GPU = ['drm_panel_orientation_quirks', 'drm', 'gpu_sched', 'drm_shmem_helper', 'panfrost']
+PROTECTED = base.SERVICES + ['tablet-netwatch', '@SHARE_GUARD@', 'docker', 'containerd']
+MOUNT = r'@SHARE_MOUNT_UNIT@'
+SCHEMA = {'version': 1, 'deadline_boot_seconds': 2400, 'soak_seconds': 1200,
+          'sample_seconds': 10, 'boot_margin_seconds': 300}
+
+
+class IO(base.IO):
+    def capture(self, argv, timeout):
+        env = dict(os.environ, PATH='/usr/sbin:/usr/bin:/sbin:/bin', LC_ALL='C')
+        env.pop('PYTHONPATH', None)
+        env.pop('PYTHONHOME', None)
+        try:
+            r = base.subprocess.run(argv, capture_output=True, timeout=timeout, env=env)
+            return dict(returncode=r.returncode, stdout=r.stdout.decode(errors='replace'), stderr=r.stderr.decode(errors='replace'), timeout=False)
+        except base.subprocess.TimeoutExpired as e:
+            return dict(returncode=None, stdout=(e.stdout or b'').decode(errors='replace'), stderr=(e.stderr or b'').decode(errors='replace'), timeout=True)
+
+
+class Persistent(base.Trial):
+    def __init__(self, manifest_path, io):
+        super().__init__(manifest_path, io)
+        p = self.m['persistent']
+        require(p['bounds'] == SCHEMA and all(type(v) is int for v in p['bounds'].values()), 'typed fixed persistent bounds')
+        require(p['control_path'] == self.directory + '/persistent-control.py', 'private persistent helper')
+        self.file(p['control_path'])
+        require(self.m['deadline_seconds'] == 600, 'legacy invariant retained')
+        require(all(n in self.m['candidate_modules'] for n in GPU), 'five-module GPU closure')
+
+    def now(self):
+        value = self.io.read('/proc/uptime').decode().split()[0]
+        require(re.fullmatch(r'[0-9]+\.[0-9]+', value), 'invalid boot-relative uptime')
+        return float(value)
+
+    def policy(self):
+        r = self.state('policy')
+        require(r is None or r.get('mode') in ['trial', 'enabled', 'disabled'], 'invalid policy')
+        return r['mode'] if r else 'trial'
+
+    def material(self):
+        result = super().material()
+        for path, r in self.m['native_libraries'].items():
+            require(digest(self.io.read(path)) == r['sha256'], 'native library hash: ' + path)
+        for path, r in {**self.m['original_symlink_selections'], **self.m['native_soname_selections']}.items():
+            p = self.io.path(path)
+            require(p.is_symlink() and os.readlink(p) == r['target'] and str(p.resolve()) == str(self.io.path(r['realpath']).resolve()), 'native selection: ' + path)
+        for path, target in self.m['private_symlinks'].items():
+            require(self.io.path(path).is_symlink() and os.readlink(self.io.path(path)) == target, 'private EGL alias')
+        return result
+
+    def timer_scheduled(self):
+        require(self.io.run(['systemctl', 'is-active', '@LCD_NAMESPACE@-gpu-deadline.timer']) == 'active', 'deadline inactive')
+        peer = ['dbus-send', '--peer=unix:path=/run/systemd/private', '--print-reply', '--dest=org.freedesktop.systemd1',
+                '/org/freedesktop/systemd1/unit/@DBUS_NAMESPACE@_2dgpu_2ddeadline_2etimer',
+                'org.freedesktop.DBus.Properties.Get', 'string:org.freedesktop.systemd1.Timer']
+        def body(prop):
+            reply = self.io.run([*peer, 'string:' + prop]).split('\n', 1)
+            require(len(reply) == 2 and reply[0].startswith('method return '), 'invalid typed peer reply')
+            return reply[1]
+        n = re.fullmatch(r'\s*variant\s+uint64\s+([0-9]+)\s*', body('NextElapseUSecMonotonic'))
+        require(n and 2400000000 <= int(n[1]) <= 2401000000, 'persistent deadline not exact boot2400')
+        s = re.fullmatch(r'\s*variant\s+array\s+\[\s*struct\s+\{\s*string\s+"OnBootUSec"\s+uint64\s+2400000000\s+uint64\s+([0-9]+)\s*\}\s*\]\s*', body('TimersMonotonic'))
+        require(s and int(s[1]) == int(n[1]), 'persistent timer base/type')
+
+    def owned(self, current, baseline, candidate):
+        intent = self.state('selection-intent')
+        require(intent and intent.get('source_sha256') in [digest(baseline), digest(candidate)] and
+                intent.get('target_sha256') in [digest(baseline), digest(candidate)] and
+                intent['source_sha256'] != intent['target_sha256'], 'missing exact owned write intent')
+        source = baseline if intent['source_sha256'] == digest(baseline) else candidate
+        target = baseline if intent['target_sha256'] == digest(baseline) else candidate
+        require(current in [source, target] or self.interrupted(current, target, source), 'foreign full partition, not owned interrupted write')
+
+    def runtime_material(self):
+        index = self.m['runtime_index']
+        self.file(index)
+        records = json.loads(self.io.read(index))
+        for path, sha in records['files'].items():
+            self.io.secure(path)
+            require(digest(self.io.read(path)) == sha, 'private runtime bytes: ' + path)
+        for path, target in records['symlinks'].items():
+            p = self.io.path(path)
+            require(p.is_symlink() and os.readlink(p) == target, 'private runtime selection: ' + path)
+
+    def stage(self):
+        self.runtime_material()
+        require(self.policy() == 'trial' and self.state('selection-intent') is None, 'fresh trial namespace required')
+        # The base stage still performs full identity/material/graph/RO checks and immediate repair.
+        require(self.identity() == 'baseline', 'baseline staging only')
+        baseline, candidate = self.material()
+        require(self.current() == baseline, 'baseline full partition required')
+        self.save('selection-intent', source_sha256=digest(baseline), target_sha256=digest(candidate))
+        return super().stage()
+
+    def restore(self, receipt=True):
+        baseline, candidate = self.material()
+        current = self.current()
+        self.owned(current, baseline, candidate)
+        self.save('selection-intent', source_sha256=digest(candidate), target_sha256=digest(baseline))
+        if current != baseline:
+            self.write(baseline)
+        self.readonly()
+        require(self.current() == baseline, 'full baseline readback')
+        self.originals()
+        self.save('baseline-verified', baseline_sha256=digest(baseline), candidate_sha256=digest(candidate))
+        self.arm()
+        try:
+            if receipt:
+                self.save('early-receipt', baseline_sha256=digest(baseline), candidate_sha256=digest(candidate))
+        except BaseException:
+            self.io.rtc(0)
+            raise
+
+    def early(self):
+        branch = self.identity()
+        with self.io.lock(self.directory + '/transaction.lock'):
+            if branch == 'baseline':
+                if self.state('selection-intent'):
+                    # Preserve the previous candidate-boot receipt for unchanged safe cleanup.
+                    self.restore(receipt=False)
+                    self.save('policy', mode='disabled', reason='baseline fallback; no automatic retry')
+                return 'baseline: no GPU; fallback disabled'
+            self.timer_scheduled()
+            require(self.now() < 300, 'early recovery too late')
+            self.restore()
+            self.runtime_material()
+            self.save('runtime-verified', index_sha256=self.m['files'][self.m['runtime_index']]['sha256'])
+        return 'baseline full/read-only/RTC1 before any guarded loader'
+
+    def admit(self):
+        if self.identity() == 'baseline':
+            self.originals()
+            return 'baseline'
+        receipt = self.state('early-receipt')
+        require(receipt and receipt['boot_id'] == self.boot and
+                receipt['baseline_sha256'] == self.m['baseline_full_sha256'] and
+                receipt['candidate_sha256'] == self.m['candidate_full_sha256'], 'current-boot early receipt required')
+        self.material()
+        self.readonly()
+        current = digest(self.current())
+        if current != self.m['baseline_full_sha256']:
+            self.healthy_selection()
+        require(self.io.read('/sys/kernel/mt6755_pmic/boot_recovery').strip() == b'1', 'RTC not armed')
+        runtime = self.state('runtime-verified')
+        require(runtime and runtime['boot_id'] == self.boot and runtime['index_sha256'] == self.m['files'][self.m['runtime_index']]['sha256'], 'current-boot full runtime verification required')
+        return 'candidate'
+
+    def unit(self):
+        props = ['ActiveState', 'Result', 'InvocationID', 'ExecMainStartTimestampMonotonic']
+        text = self.io.run(['systemctl', 'show', self.m['test_unit'], *sum((['-p', p] for p in props), [])])
+        return dict(line.split('=', 1) for line in text.splitlines())
+
+    def sample(self):
+        def number(path):
+            return int(self.io.read(path).strip())
+        battery = '/sys/class/power_supply/battery/'
+        zones = self.io.path('/sys/class/thermal').glob('thermal_zone*')
+        temps = {self.io.read('/sys/class/thermal/' + p.name + '/type').decode().strip():
+                 number('/sys/class/thermal/' + p.name + '/temp') for p in zones}
+        r = dict(uptime=self.now(), cpu_mC=temps['cpu-thermal'], battery_tenth_C=number(battery + 'temp'),
+                 capacity=number(battery + 'capacity'), voltage_uV=number(battery + 'voltage_now'),
+                 current_uA=number(battery + 'current_now'), health=self.io.read(battery + 'health').decode().strip())
+        require(0 <= r['cpu_mC'] < 75000 and 0 <= r['battery_tenth_C'] < 400 and
+                40 <= r['capacity'] <= 100 and 3600000 <= r['voltage_uV'] <= 4250000 and r['health'] == 'Good', 'power/thermal gate')
+        return r
+
+    def display_health(self):
+        if self.io.exists('/dev/fb0'):
+            return
+        owner = '@RUNTIME_DIR@/owner.json'
+        self.io.secure(owner, private=True)
+        record = json.loads(self.io.read(owner))
+        require(record['boot_id'] == self.boot and record['phase'] in ['desktop', 'returning'], 'no owned current-boot DRM handover')
+        pid = record['pid']
+        require(type(pid) is int and pid > 1, 'invalid display owner PID')
+        process = self.io.path('/proc/' + str(pid))
+        require(process.stat().st_uid == 0 and self.io.read('/proc/' + str(pid) + '/stat').decode().rsplit(') ', 1)[1].split()[19] == record['start_ticks'], 'display owner lifetime changed')
+        cards = [p for p in self.io.path('/sys/class/drm').glob('card[0-9]*') if re.fullmatch('card[0-9]+', p.name) and (p/'device/driver').resolve().name == 'simpledrm-display']
+        require(len(cards) == 1, 'exclusive owned simpledrm display required')
+
+    def health(self):
+        require(self.identity() == 'candidate', 'candidate health only')
+        self.material()
+        self.notes(self.m['candidate_modules'], 'candidate', True)
+        self.params('snd_soc_mt6755_tablet', base.AUDIO)
+        self.params('mt6750_camera', base.CAMERA)
+        for name in PROTECTED:
+            self.io.run(['systemctl', 'is-active', '--quiet', name + '.service'])
+        self.io.run(['mountpoint', '-q', '@SHARE_PATH@'])
+        require('Connected to ' in self.io.run(['iw', 'dev', 'wlan0', 'link']), 'WiFi unassociated')
+        require(self.io.run(['ip', '-o', '-4', 'addr', 'show', 'dev', 'tun0']), 'VPN address absent')
+        require(self.io.run(['systemctl', 'show', '-p', 'RuntimeWatchdogUSec', '--value']) == '20s', 'watchdog not20s')
+        require(any(os.readlink(p) == '/dev/watchdog0' for p in self.io.path('/proc/1/fd').iterdir()), 'PID1 watchdog FD missing')
+        require(not self.io.run(['systemctl', '--failed', '--no-legend', '--plain']), 'failed units')
+        self.display_health()
+        boundary = self.state('kernel-boundary')
+        if boundary and boundary['boot_id'] == self.boot:
+            messages = self.io.run(['dmesg', '--raw'])
+            require(messages.startswith(boundary['text']), 'kernel log boundary lost')
+            new = messages[len(boundary['text']):]
+            optional = [line for line in new.split('\n')
+                        if line.partition('] ')[2] == 'panfrost 13040000.gpu: error -ENODEV: _opp_set_regulators: no regulator (mali) found'
+                        and re.fullmatch(r'<3>\[[ ]*[0-9]+\.[0-9]{6}', line.partition('] ')[0])]
+            require(len(optional) <= 1, 'repeated optional-regulator diagnostic')
+            new = '\n'.join(line for line in new.split('\n') if line not in optional)
+            require(not re.search(r'BUG:|Oops:|Kernel panic|WARNING:|(?:panfrost|gpu|mmu).*?(?:fault|timeout|error)',
+                                  new, re.I), 'new kernel/GPU/MMU fault')
+        self.io.run(base.SILENCE)
+        return self.sample()
+
+    def render_case(self, name):
+        nodes = list(self.io.path('/dev/dri').glob('renderD*'))
+        require(len(nodes) == 1, 'exactly one render node')
+        node = '/dev/dri/' + nodes[0].name
+        st = nodes[0].stat()
+        require(stat.S_ISCHR(st.st_mode) and os.major(st.st_rdev) == 226, 'render character node')
+        require(self.io.path('/sys/class/drm/' + nodes[0].name + '/device/driver').resolve().name == 'panfrost', 'Panfrost node owner')
+        dest = self.directory + '/' + name
+        self.io.run(['/bin/bash', self.directory + '/offscreen/run-single-case.sh', node, dest], timeout=45)
+        result = audit_render({n: self.io.read(dest + '/' + n) for n in ['exit-status', 'result.qpa', 'strace.log']}, node, self.m)
+        self.save(name + '-receipt', **result)
+        return result
+
+    def startup_share(self, unit):
+        binding = self.m['persistent']['startup_mount']
+        require(binding['unit'] == MOUNT, 'foreign startup mount name')
+        start = self.now()
+        end = min(start + 20, 240, int(unit['ExecMainStartTimestampMonotonic']) / 1000000 + 30)
+        attempts = []
+        self.originals()
+        while self.now() < end:
+            current = self.unit()
+            require(current['InvocationID'] == unit['InvocationID'] and current['ActiveState'] == 'activating', 'automatic unit/cgroup invocation changed during readiness')
+            self.io.secure(binding['fragment'])
+            require(digest(self.io.read(binding['fragment'])) == binding['sha256'], 'foreign startup mount fragment')
+            record = {'boot_seconds': self.now()}; attempts.append(record)
+            props = ['Id', 'LoadState', 'FragmentPath', 'DropInPaths', 'Where', 'What', 'Type', 'SourcePath']
+            commands = [('show', ['systemctl', 'show', MOUNT] + sum([['-p', p] for p in props], []), 2),
+                        ('start', ['systemctl', 'start', MOUNT], 15),
+                        ('probe', ['mountpoint', '-q', binding['where']], 1)]
+            for name, argv, limit in commands:
+                remaining = end - self.now()
+                require(remaining > 0, 'startup share readiness deadline')
+                record[name] = dict(argv=argv, **self.io.capture(argv, timeout=min(limit, remaining)))
+                self.save('startup-share', start=start, end=end, attempts=attempts)
+                if name == 'show':
+                    require(record[name]['returncode'] == 0 and not record[name]['timeout'], 'startup mount query failed')
+                    state = dict(line.split('=', 1) for line in record[name]['stdout'].splitlines())
+                    state['DropInPaths'] = base.shlex.split(state['DropInPaths'])
+                    require(state == dict(Id=MOUNT, LoadState='loaded', FragmentPath=binding['fragment'], DropInPaths=binding['dropins'], Where=binding['where'], What=binding['what'], Type=binding['type'], SourcePath=binding['source']), 'foreign startup mount unit/fragment')
+            if all(record[n]['returncode'] == 0 and not record[n]['timeout'] for n in ['start', 'probe']):
+                require(self.now() < end, 'startup share readiness deadline')
+                self.material()
+                require(self.now() < end and self.unit() == unit, 'startup deadline or automatic unit/cgroup changed')
+                return
+            time.sleep(min(2, max(0, end - self.now())))
+        raise RuntimeError('startup share readiness deadline; no GPU load')
+
+    def auto(self):
+        if self.admit() == 'baseline':
+            return 'baseline: GPU skipped, no health receipt'
+        require(self.policy() != 'disabled', 'fallback policy disabled')
+        invocation = os.environ.get('INVOCATION_ID', '')
+        u = self.unit()
+        require(re.fullmatch('[0-9a-f]{32}', invocation) and u['InvocationID'] == invocation and
+                u['ActiveState'] == 'activating' and int(u['ExecMainStartTimestampMonotonic']) > 0, 'must execute in actual automatic unit')
+        require(self.state('auto-receipt') is None or self.state('auto-receipt')['boot_id'] != self.boot, 'no same-boot automatic retry')
+        require(self.now() < 300, 'automatic boot loading too late')
+        self.startup_share(u)
+        self.notes(self.m['candidate_modules'], 'candidate')
+        for n in GPU:
+            require(not self.io.exists('/sys/module/' + n), 'GPU already loaded before automatic unit')
+        devices = self.io.read('/proc/devices').decode().split('Block devices:', 1)[0]
+        entries = [(int(n), name) for n, name in re.findall(r'^\s*(\d+)\s+(\S+)\s*$', devices, re.M)]
+        require(len([n for n, name in entries if name == 'ampc0' and n != 226]) == 1 and
+                not any(n == 226 for n, _ in entries), 'ampc0 non226 and major226 free BEFORE DRM')
+        self.save('pre-drm', devices=devices)
+        self.save('kernel-boundary', text=self.io.run(['dmesg', '--raw']))
+        for n in GPU:
+            path = self.m['candidate_modules'][n]['path']
+            self.file(path)
+            argv = ['strace', '-f', '-ttt', '-T', '-s', '256', '-e', 'trace=init_module,finit_module,delete_module',
+                    '-o', self.directory + '/load-' + self.boot + '-' + n + '.strace', '/usr/sbin/insmod', path]
+            capture = self.io.capture(argv, timeout=25)
+            self.save('load-' + n, argv=argv, **capture)
+            require(capture['returncode'] == 0 and not capture['timeout'], 'captured module load failed: ' + n)
+            self.notes([n], 'candidate', True)
+        rendered = self.render_case('auto-' + self.boot)
+        sample = self.health()
+        self.save('auto-receipt', invocation=invocation, render=rendered, sample=sample)
+        if self.policy() == 'enabled':
+            self.commit()
+        return 'automatic render verified; trial does NOT persist' if self.policy() == 'trial' else 'enabled boot committed'
+
+    def auto_receipt(self, inside=False):
+        r = self.state('auto-receipt')
+        u = self.unit()
+        require(r and r['boot_id'] == self.boot and r['invocation'] == u['InvocationID'] and
+                u['ActiveState'] in (['active', 'activating'] if inside else ['active']) and
+                int(u['ExecMainStartTimestampMonotonic']) > 0 and u['Result'] == 'success', 'no actual successful current-boot automatic GPU execution')
+        return r
+
+    def healthy_selection(self):
+        require(self.policy() == 'enabled', 'not enabled')
+        r = self.state('healthy')
+        require(r and r['boot_id'] == self.boot and r['full_sha256'] == self.m['candidate_full_sha256'], 'no exact current healthy receipt')
+        auto = self.auto_receipt(inside=True)
+        require(r['invocation'] == auto['invocation'], 'healthy invocation changed')
+        self.readonly()
+        require(digest(self.current()) == self.m['candidate_full_sha256'], 'candidate full partition changed')
+        require(self.io.read('/sys/kernel/mt6755_pmic/boot_recovery').strip() == b'1', 'RTC changed')
+
+    def commit(self):
+        with self.io.lock(self.directory + '/transaction.lock'):
+            require(self.policy() == 'enabled' and self.now() < 2100, 'enabled and within commit budget')
+            self.auto_receipt(inside=True)
+            baseline, candidate = self.material()
+            require(self.current() == baseline, 'commit only after current-boot baseline restoration')
+            self.admit()
+            self.health()
+            self.save('selection-intent', source_sha256=digest(baseline), target_sha256=digest(candidate))
+            try:
+                self.write(candidate)
+                self.arm()
+                self.save('healthy', full_sha256=digest(candidate), invocation=self.state('auto-receipt')['invocation'])
+            except BaseException:
+                # A candidate-owned failed/partial commit is repaired immediately, never called healthy.
+                self.save('policy', mode='disabled', reason='candidate commit failed')
+                self.restore()
+                raise
+        return 'candidate full readback/read-only/RTC1 and exact current-boot receipt'
+
+    def soak(self):
+        require(self.policy() == 'trial' and self.admit() == 'candidate', 'trial soak only')
+        self.auto_receipt()
+        start = self.now()
+        require(start < 900, 'need full1200s plus300s boot margin')
+        samples, rendered, excluded = [], None, []
+        def full_check(phase):
+            began = self.now()
+            self.health()
+            excluded.append(dict(phase=phase, start=began, end=self.now()))
+        try:
+            full_check('start-full-check')
+            while True:
+                self.auto_receipt()
+                # One grouped service observation, no integrity scan in quiet sampling intervals.
+                active = self.io.run(['systemctl', 'is-active', *[n + '.service' for n in PROTECTED]])
+                require(active.splitlines() == ['active'] * len(PROTECTED), 'protected service inactive during soak')
+                samples.append(self.sample())
+                self.save('soak-progress', start=start, samples=samples, render=rendered, excluded_intervals=excluded)
+                elapsed = self.now() - start
+                require(self.now() < 2100, 'soak must finish before boot2100')
+                if elapsed >= 1200:
+                    break
+                if elapsed >= 300 and rendered is None:
+                    full_check('pre-render-full-check')
+                    began = self.now()
+                    rendered = self.render_case('soak-' + self.boot)
+                    excluded.append(dict(phase='render', start=began, end=self.now()))
+                    full_check('post-render-full-check')
+                time.sleep(10)
+            require(rendered is not None, 'soak render absent')
+            full_check('end-full-check')
+            self.save('soak-receipt', start=start, end=self.now(), samples=samples, render=rendered, excluded_intervals=excluded)
+        except BaseException as failure:
+            # Only an admitted, actually running soak owns this immediate checked return attempt.
+            recovery_error = None
+            try:
+                self.finish()
+            except BaseException as error:
+                recovery_error = error
+            errors = [failure] + ([recovery_error] if recovery_error is not None else [])
+            try:
+                self.save('soak-failure', failure=dict(type=type(failure).__name__, message=str(failure)),
+                          recovery_requested=recovery_error is None,
+                          recovery_error=None if recovery_error is None else dict(type=type(recovery_error).__name__, message=str(recovery_error)))
+            except BaseException as error:
+                raise BaseExceptionGroup('soak failure and failure recording checked return', [*errors, error]) from None
+            if recovery_error is not None:
+                raise BaseExceptionGroup('soak failure and checked baseline return failure', errors) from None
+            raise
+        return 'measured idle/render/idle soak complete; parent power acceptance still required'
+
+    def enable(self, acceptance_sha):
+        r = self.state('soak-receipt')
+        raw = self.io.read(self.directory + '/soak-receipt.json')
+        require(r and r['boot_id'] == self.boot and digest(raw) == acceptance_sha and
+                1200 <= r['end'] - r['start'] < 1500 and len(r['samples']) >= 100, 'explicit exact current-boot soak acceptance required')
+        self.auto_receipt()
+        self.health()
+        self.save('policy', mode='enabled', accepted_soak_sha256=acceptance_sha)
+        return self.commit()
+
+    def finish(self):
+        if self.identity() == 'baseline':
+            return 'baseline: no reboot'
+        self.save('policy', mode='disabled', reason='checked return')
+        with self.io.lock(self.directory + '/transaction.lock'):
+            unit = self.m['test_unit']
+            fragment = '/etc/systemd/system/' + unit
+            self.file(fragment)
+            self.io.run(['systemctl', 'stop', unit], timeout=20)
+            properties = ['ActiveState', 'MainPID', 'ControlPID', 'ControlGroup', 'FragmentPath', 'Result', 'ExecMainCode', 'ExecMainStatus', 'InvocationID']
+            state = dict(line.split('=', 1) for line in self.io.run(['systemctl', 'show', unit] + sum([['-p', p] for p in properties], [])).splitlines())
+            self.save('owned-stop', unit=unit, state=state)  # Preserve the startup failure before a scoped reset.
+            require(set(state) == set(properties) and state['FragmentPath'] == fragment, 'foreign automatic unit fragment/state')
+            require(state['ActiveState'] in ['inactive', 'failed'] and state['MainPID'] == state['ControlPID'] == '0', 'owned automatic unit still busy')
+            group = state['ControlGroup']
+            if group:
+                require(group == '/system.slice/' + unit, 'foreign automatic cgroup')
+                events = dict(line.split() for line in self.io.read('/sys/fs/cgroup' + group + '/cgroup.events').decode().splitlines())
+                require(events.get('populated') == '0', 'owned automatic cgroup still populated')
+            if state['ActiveState'] == 'failed':
+                self.file(fragment)
+                self.io.run(['systemctl', 'reset-failed', unit])
+            require(self.io.run(['systemctl', 'show', unit, '-p', 'ActiveState', '--value']) == 'inactive', 'owned automatic unit not inactive after stop/reset')
+            self.restore()
+            self.save('return-intent', baseline_sha256=self.m['baseline_full_sha256'])
+            self.io.run(['systemctl', 'reboot'])
+        return 'baseline full/read-only/RTC1; ordinary reboot requested'
+
+    def deadline(self):
+        if self.identity() == 'baseline':
+            return 'baseline deadline: no reboot'
+        try:
+            self.healthy_selection()
+            self.health()
+            return 'exact enabled current-boot healthy selection: deadline no-op; timer NEVER stopped'
+        except Exception:
+            return self.finish()
+
+
+def audit_render(logs, node, m):
+    from PIL import Image
+    require(logs['exit-status'].strip() == b'0', 'not normal exit0')
+    q = logs['result.qpa'].decode()
+    require(q.count('#beginTestCaseResult ') == 1 and '#endSession' in q and
+            '#sessionInfo renderer "Mali-T860 MC2 (Panfrost)"' in q, 'single hardware renderer case')
+    root = ET.fromstring(q[q.index('<?xml'):q.index('</TestCaseResult>') + len('</TestCaseResult>')])
+    require(root.attrib['CasePath'] == 'dEQP-GLES2.functional.shaders.builtin_variable.frontfacing' and
+            [r.attrib['StatusCode'] for r in root.findall('Result')] == ['Pass'], 'singleCasePass required')
+    images = {r.attrib['Name']: Image.open(io.BytesIO(base64.b64decode(r.text))).convert('RGBA') for r in root.findall('.//Image')}
+    require(set(images) == {'Result', 'Reference', 'ErrorMask'} and all(i.size == (64, 64) for i in images.values()), 'bounded pixel images')
+    require(images['Result'].tobytes() == images['Reference'].tobytes(), 'pixel mismatch')
+    # Unmodified CTS5bb4c7e FrontFacingCase reference loops, lines645-659:
+    # image rows0..31 green/blue, rows32..63 blue/green. No GPU-output-derived oracle.
+    green, blue = bytes((0, 255, 0, 255)), bytes((0, 0, 255, 255))
+    expected = (green * 32 + blue * 32) * 32 + (blue * 32 + green * 32) * 32
+    require(images['Result'].tobytes() == expected and images['Reference'].tobytes() == expected, 'source-derived quadrant pattern mismatch')
+    require(images['ErrorMask'].tobytes() == green * 4096, 'non-passing ErrorMask')
+    trace = logs['strace.log'].decode()
+    counts = {}
+    for token in ['PANFROST_SUBMIT', 'PANFROST_WAIT_BO', 'SYNCOBJ_WAIT']:
+        counts[token] = sum(token in line and 'ioctl(' in line and '<' + node + '<char 226:' in line and ') = 0 ' in line for line in trace.splitlines())
+    require(all(v > 0 for v in counts.values()), 'successful submit/BO/fence waits on actual render FD required')
+    for path in m['native_libraries']:
+        if path.endswith('.json'):
+            continue
+        if path.endswith('/libEGL.so.1.1.0'):
+            # Exact same native bytes are deliberately selected through the private EGL alias.
+            path = m['trial_dir'] + '/offscreen/lib/libEGL.so.1.1.0'
+        require(any('openat(' in line and re.search(r' = [0-9]+<' + re.escape(path) + r'>', line) for line in trace.splitlines()), 'actual native library selection: ' + path)
+    return dict(normal_exit=True, singleCasePass=True, pixels=4096, pixel_sha256=digest(images['Result'].tobytes()), ioctls=counts)
+
+
+def main(argv):
+    require(len(argv) in [3, 4], 'MANIFEST ACTION [accepted-soak-sha256]')
+    def interrupted(signum, frame):
+        raise InterruptedError('signal ' + str(signum))
+    signal.signal(signal.SIGTERM, interrupted)
+    signal.signal(signal.SIGINT, interrupted)
+    t = Persistent(argv[1], IO())
+    actions = {'stage': t.stage, 'early': t.early, 'admit': t.admit, 'auto': t.auto,
+               'soak': t.soak, 'return': t.finish, 'deadline': t.deadline, 'cleanup': t.cleanup, 'health': t.health}
+    if argv[2] == 'enable':
+        require(len(argv) == 4, 'exact accepted soak hash required')
+        print(t.enable(argv[3]))
+    elif argv[2] in ['start', 'stop']:
+        print(t.start(argv[3]) if argv[2] == 'start' else t.stop())
+    else:
+        require(argv[2] in actions, 'unknown action')
+        print(actions[argv[2]]())
+
+
+if __name__ == '__main__':
+    main(sys.argv)
