@@ -34,10 +34,10 @@ jobs:
 
       - name: Adapt DTS and MT6351 safety patches for Sony Xperia XA (F3111)
         run: |
-          python3 - << 'EOF'
+          python3 - << 'PYEOF'
           import re
 
-          # 1. Вырезаем прямые записи в регистры MT6353 (0x0a8a и 0x02aa) из head.S
+          # 1. Полностью блокируем любые ранние записи через PWRAP в head.S (MT6353 != MT6351)
           h_path = "linux/arch/arm64/kernel/head.S"
           h = open(h_path).read()
           h = re.sub(
@@ -46,21 +46,37 @@ jobs:
               h,
               flags=re.S
           )
+          h = h.replace(
+              "SYM_CODE_START_LOCAL(bringup_pwrap_write)\n",
+              "SYM_CODE_START_LOCAL(bringup_pwrap_write)\n\tret\n"
+          )
           open(h_path, "w").write(h)
 
-          # 2. Отключаем отложенную консоль в build.sh, чтобы сразу видеть лог на экране
+          # 2. Обезвреживаем MT6353-специфичные записи в drivers/soc/mediatek/mt6755-pmic.c
+          pmic_path = "linux/drivers/soc/mediatek/mt6755-pmic.c"
+          pm = open(pmic_path).read()
+          pm = pm.replace("if (!battery_read(&vbat, &ichg))", "if (0 && !battery_read(&vbat, &ichg))")
+          pm = pm.replace("mt6755_pmic_rmw(0x0A", "// disabled MT6353 LDO write: mt6755_pmic_rmw(0x0A")
+          pm = pm.replace("auxadc_hw_init();", "// disabled MT6353 auxadc_hw_init();")
+          pm = pm.replace("chr_hw_init();", "// disabled MT6353 chr_hw_init();")
+          pm = pm.replace("queue_delayed_work(system_freezable_wq, &chr_work, 0);", "// disabled MT6353 chr_work;")
+          pm = pm.replace("pwrkey_init(&pdev->dev);", "// disabled MT6353 pwrkey_init;")
+          pm = pm.replace("mt6755_rtc_cancel_reboot_alarm();", "// disabled MT6353 rtc_cancel;")
+          open(pmic_path, "w").write(pm)
+
+          # 3. Отключаем отложенную консоль в build.sh, чтобы сразу видеть лог на экране
           b_path = "build.sh"
           b = open(b_path).read()
           b = b.replace('-e FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER', '-d FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER')
           open(b_path, "w").write(b)
 
-          # 3. Убираем планшетный модем 0x8e000000 из check-dtb.py
+          # 4. Убираем планшетный модем 0x8e000000 из check-dtb.py
           c_path = "check-dtb.py"
           c = open(c_path).read()
           c = c.replace("(0x8e000000, 0xa000000, 'ccci-md'),", "")
           open(c_path, "w").write(c)
 
-          # 4. Адаптируем DTS под Sony Xperia XA (F3111)
+          # 5. Адаптируем DTS под Sony Xperia XA (F3111)
           p = "linux/arch/arm64/boot/dts/mediatek/mt6750-k50v1-tablet.dts"
           s = open(p).read()
           s = s.replace('model = "MT6750 tablet k50v1";', 'model = "Sony Xperia XA (F3111)";')
@@ -77,8 +93,17 @@ jobs:
                         'sony_modem@72000000 {\n\t\t\treg = <0x0 0x72000000 0x0 0x7000000>;\n\t\t\tno-map;\n\t\t};\n\n\t\tminirdump@444f0000 {')
           s = s.replace('keypad: keypad { status = "disabled"; };',
                         'keypad: keypad { status = "disabled"; };\n\t\tapirtx: apirtx { status = "disabled"; };\n\t\tgyroscope: gyroscope { status = "disabled"; };\n\t\talsps: alsps { status = "disabled"; };')
+          # Отключаем планшетные узлы (backlight PWM, i2c_1..3, mmc1), чтобы не трогать чужие GPIO/шины Sony
+          for node in [
+              'backlight: backlight {',
+              'mmc1: mmc@11240000 {',
+              'i2c_1: i2c@11008000 {',
+              'i2c_2: i2c@11009000 {',
+              'i2c_3: i2c@1100f000 {'
+          ]:
+              s = s.replace(node, node + '\n\t\tstatus = "disabled";')
           open(p, "w").write(s)
-          EOF
+          PYEOF
 
       - name: Build kernel & DTB
         id: build_kernel
