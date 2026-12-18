@@ -52,15 +52,29 @@ jobs:
           PY
 
       - name: Build kernel & DTB
+        id: build_kernel
         run: |
           ./build.sh config
           ./build.sh
 
       - name: Build boot-mainline-tuba.img
+        id: build_img
         run: |
           ./mkimage.sh tuba
 
+      - name: Upload raw kernel & DTB (if packaging fails)
+        if: failure() && steps.build_kernel.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: raw-kernel-dtb
+          if-no-files-found: ignore
+          path: |
+            out/arch/arm64/boot/Image.gz
+            out/arch/arm64/boot/dts/mediatek/mt6750-k50v1-tablet.dtb
+            out/Image.gz-dtb
+
       - name: Upload boot image artifact
+        if: steps.build_img.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: boot-mainline-tuba
