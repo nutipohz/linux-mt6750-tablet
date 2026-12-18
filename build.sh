@@ -38,7 +38,7 @@ if [ ! -f $OUT/.config ] || [ "${1:-all}" = config ]; then
   for o in MTK_THERMAL MTK_SOC_THERMAL; do $C -e $o; done
   # GPIO/EINT, I2C0, Goodix touchscreen
   for o in PINCTRL PINCTRL_MT6755 GPIOLIB I2C I2C_CHARDEV I2C_MT65XX INPUT_TOUCHSCREEN IIO QMA6100P; do $C -e $o; done
-  $C -m TOUCHSCREEN_SILEAD   # needs its firmware from the rootfs: module
+  $C -e TOUCHSCREEN_ELAN   # needs its firmware from the rootfs: module
   # bring-up: allow /dev/mem reads of RAM (lk log_store at 0x7ff80000, stock-vs-mainline register work)
   $C -d STRICT_DEVMEM
   # bring-up essentials
@@ -91,7 +91,7 @@ if [ ! -f $OUT/.config ] || [ "${1:-all}" = config ]; then
   # (or tablet-splash animates) until the login prompt or an error message
   $C -e FRAMEBUFFER_CONSOLE_ROTATION -e FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER -d MTK_SOCINFO
   if [ "${BOOT_VERBOSE:-0}" = 1 ]; then VERB="loglevel=8 ignore_loglevel"; else VERB="quiet"; fi
-  $C --set-str CMDLINE "console=tty0 fbcon=rotate:1 $VERB clk_ignore_unused pd_ignore_unused panic=10 rdinit=/init keep_bootcon g_ether.dev_addr=02:4d:54:00:00:02 g_ether.host_addr=02:4d:54:00:00:01"
+  $C --set-str CMDLINE "console=tty0 loglevel=8 ignore_loglevel clk_ignore_unused pd_ignore_unused panic=10 rdinit=/init keep_bootcon g_ether.dev_addr=02:4d:54:00:00:02 g_ether.host_addr=02:4d:54:00:00:01"
   $C -e CMDLINE_FORCE -e SERIAL_EARLYCON_RAM_FORCE
   $M olddefconfig
 fi

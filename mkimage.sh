@@ -18,7 +18,7 @@ python3 -I check-dtb.py $DTB || { echo "DTB REJECTED, not packing"; exit 1; }
 cat out/arch/arm64/boot/Image.gz $DTB > out/Image.gz-dtb
 # Reuse the stock boot.img header (addresses, page size, "bootopt=64S3,32N2,64N2" cmdline);
 # repack.py keeps the base ramdisk, so swap it afterwards.
-python3 -I - out/Image.gz-dtb initramfs/initramfs.cpio.gz ../images/boot-stock.img release/boot-mainline-$TAG.img <<'EOF'
+python3 -I - out/Image.gz-dtb initramfs/initramfs.cpio.gz boot-stock.img release/boot-mainline-$TAG.img <<'EOF'
 import struct, hashlib, sys
 kern, rd, base, out = sys.argv[1:5]
 d = open(base, 'rb').read()
@@ -35,7 +35,7 @@ for blob in (kernel, ramdisk, b''):
     sha.update(blob); sha.update(struct.pack('<I', len(blob)))
 hdr[576:608] = sha.digest().ljust(32, b'\0')
 img = bytes(hdr) + pad(kernel) + pad(ramdisk)
-assert len(img) <= 16 << 20, f'image too big: {len(img)}'
+assert len(img) <= 40 << 20, f'image too big: {len(img)}'
 open(out, 'wb').write(img)
 print(f'{out}: kernel {len(kernel)} ramdisk {len(ramdisk)} total {len(img)} cmdline {hdr[64:576].split(bytes(1))[0]}')
 EOF

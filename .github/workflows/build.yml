@@ -1,0 +1,48 @@
+name: Build Sony Xperia XA Mainline
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            bc bison flex libssl-dev libelf-dev dwarves device-tree-compiler cpio gzip busybox-static
+
+      - name: Prepare busybox for initramfs
+        run: |
+          mkdir -p dl/busybox/x/usr/bin
+          cp /bin/busybox dl/busybox/x/usr/bin/busybox
+          chmod +x dl/busybox/x/usr/bin/busybox
+
+      - name: Clone Linux v7.3.1 & apply patches
+        run: |
+          git config --global user.email "builder@localhost"
+          git config --global user.name "Builder"
+          git clone --depth=1 --branch v7.3.1 https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git linux
+          cd linux
+          git am ../patches/linux/*.patch
+
+      - name: Build kernel & DTB
+        run: |
+          ./build.sh config
+          ./build.sh
+
+      - name: Build boot-mainline-tuba.img
+        run: |
+          ./mkimage.sh tuba
+
+      - name: Upload boot image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-mainline-tuba
+          path: release/boot-mainline-tuba.img

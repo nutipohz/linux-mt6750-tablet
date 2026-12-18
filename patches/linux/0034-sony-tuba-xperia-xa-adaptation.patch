@@ -1,0 +1,68 @@
+From: Sony Tuba Port <tuba@postmarketos.org>
+Subject: [PATCH 34/34] arm64: dts: adapt mt6750-k50v1-tablet for Sony Xperia XA (F3111)
+
+---
+ arch/arm64/boot/dts/mediatek/mt6750-k50v1-tablet.dts | 17 ++++++++++-------
+ 1 file changed, 10 insertions(+), 7 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6750-k50v1-tablet.dts b/arch/arm64/boot/dts/mediatek/mt6750-k50v1-tablet.dts
+--- a/arch/arm64/boot/dts/mediatek/mt6750-k50v1-tablet.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6750-k50v1-tablet.dts
+@@ -16,8 +16,8 @@
+ #include <dt-bindings/phy/phy.h>
+ 
+ / {
+-	model = "MT6750 tablet k50v1";
+-	compatible = "mediatek,k50v1-tablet", "mediatek,mt6755";
++	model = "Sony Xperia XA (F3111)";
++	compatible = "sony,tuba", "mediatek,k50v1-tablet", "mediatek,mt6755";
+ 
+ 	/* ATF of this era: PSCI 0.1 with explicit function IDs (as stock) */
+ 	psci {
+@@ -42,12 +42,12 @@ chosen: chosen {
+ 		stdout-path = &framebuffer0;
+ 
+ 		/* Display left running by lk; base/size from atag,videolfb (800x1280, 32bpp) */
+-		framebuffer0: framebuffer@7f190000 {
++		framebuffer0: framebuffer@7e130000 {
+ 			compatible = "simple-framebuffer";
+-			reg = <0x0 0x7f190000 0x0 0x3e8000>;
+-			width = <800>;
++			reg = <0x0 0x7e130000 0x0 0xc90000>;
++			width = <720>;
+ 			height = <1280>;
+-			stride = <(800 * 4)>;
++			stride = <(720 * 4)>;
+ 			format = "a8r8g8b8";
+ 		};
+ 	};
+@@ -106,8 +106,8 @@ lk@46000000 {
+ 			no-map;
+ 		};
+ 
+-		framebuffer@7f190000 {
+-			reg = <0x0 0x7f190000 0x0 0xdb0000>;
++		framebuffer@7e130000 {
++			reg = <0x0 0x7e130000 0x0 0xc90000>;
+ 			no-map;
+ 		};
+ 
+@@ -165,6 +165,9 @@ lk-overlay-sink {
+ 		rf_clock_buffer_ctrl: rf-clock-buffer-ctrl { status = "disabled"; };
+ 		pmic_clock_buffer_ctrl: pmic-clock-buffer-ctrl { status = "disabled"; };
+ 		keypad: keypad { status = "disabled"; };
++		apirtx: apirtx { status = "disabled"; };
++		gyroscope: gyroscope { status = "disabled"; };
++		alsps: alsps { status = "disabled"; };
+ 	};
+ 
+ 	/*
+@@ -305,7 +308,7 @@ connector {
+ 			compatible = "gpio-usb-b-connector", "usb-b-connector";
+ 			type = "micro";
+ 			label = "usb";
+-			id-gpios = <&gpio 23 GPIO_ACTIVE_HIGH>;
++			id-gpios = <&gpio 78 GPIO_ACTIVE_HIGH>;
+ 			vbus-supply = <&usb_otg_vbus>;
+ 		};
+ 

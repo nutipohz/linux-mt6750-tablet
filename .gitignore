@@ -13,3 +13,5 @@
 *.img
 *.img.zst
 /*.log
+
+!boot-stock.img
