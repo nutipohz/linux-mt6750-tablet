@@ -19,7 +19,7 @@ jobs:
         run: |
           git config --global user.email "b@localhost" && git config --global user.name "B"
           git clone --depth=1 --branch v7.3.1 https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git linux
-          git -C linux am ../patches/linux/*.patch
+          cd linux && git am ../patches/linux/*.patch
       - name: Adapt for Sony Xperia XA
         run: |
           python3 - << 'INNER'
