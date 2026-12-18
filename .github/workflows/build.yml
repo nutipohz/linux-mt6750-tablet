@@ -1,135 +1,80 @@
 name: Build Sony Xperia XA Mainline
-
 on:
   push:
     branches: [ main ]
   workflow_dispatch:
-
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repo
-        uses: actions/checkout@v4
-
-      - name: Install build dependencies
+      - uses: actions/checkout@v4
+      - name: Install deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
-            bc bison flex libssl-dev libelf-dev dwarves device-tree-compiler cpio gzip busybox-static
-
-      - name: Prepare busybox for initramfs
+          sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu bc bison flex libssl-dev libelf-dev dwarves device-tree-compiler cpio gzip busybox-static
+      - name: Busybox
         run: |
-          mkdir -p dl/busybox/x/usr/bin
-          cp /bin/busybox dl/busybox/x/usr/bin/busybox
-          chmod +x dl/busybox/x/usr/bin/busybox
-
-      - name: Clone Linux v7.3.1 & apply patches
+          mkdir -p dl/busybox/x/usr/bin && cp /bin/busybox dl/busybox/x/usr/bin/busybox && chmod +x dl/busybox/x/usr/bin/busybox
+      - name: Clone & patch
         run: |
-          git config --global user.email "builder@localhost"
-          git config --global user.name "Builder"
+          git config --global user.email "b@localhost" && git config --global user.name "B"
           git clone --depth=1 --branch v7.3.1 https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git linux
-          cd linux
-          git am ../patches/linux/*.patch
-
-      - name: Adapt DTS and MT6351 safety patches for Sony Xperia XA (F3111)
+          git -C linux am ../patches/linux/*.patch
+      - name: Adapt for Sony Xperia XA
         run: |
-          python3 - << 'PYEOF'
+          python3 - << 'INNER'
           import re
-
-          # 1. Полностью блокируем любые ранние записи через PWRAP в head.S (MT6353 != MT6351)
           h_path = "linux/arch/arm64/kernel/head.S"
-          h = open(h_path).read()
-          h = re.sub(
-              r'/\*\s*Bring-up \(MT6755/MT6353\).*?BMARK\s+1',
-              'BMARK\t1',
-              h,
-              flags=re.S
-          )
-          h = h.replace(
-              "SYM_CODE_START_LOCAL(bringup_pwrap_write)\n",
-              "SYM_CODE_START_LOCAL(bringup_pwrap_write)\n\tret\n"
-          )
+          h = re.sub(r'/\*\s*Bring-up \(MT6755/MT6353\).*?BMARK\s+1', 'BMARK\t1', open(h_path).read(), flags=re.S)
+          h = h.replace("SYM_CODE_START_LOCAL(bringup_pwrap_write)\n", "SYM_CODE_START_LOCAL(bringup_pwrap_write)\n\tret\n")
           open(h_path, "w").write(h)
 
-          # 2. Обезвреживаем MT6353-специфичные записи в drivers/soc/mediatek/mt6755-pmic.c
-          pmic_path = "linux/drivers/soc/mediatek/mt6755-pmic.c"
-          pm = open(pmic_path).read()
-          pm = pm.replace("if (!battery_read(&vbat, &ichg))", "if (0 && !battery_read(&vbat, &ichg))")
-          pm = pm.replace("mt6755_pmic_rmw(0x0A", "// disabled MT6353 LDO write: mt6755_pmic_rmw(0x0A")
-          pm = pm.replace("auxadc_hw_init();", "// disabled MT6353 auxadc_hw_init();")
-          pm = pm.replace("chr_hw_init();", "// disabled MT6353 chr_hw_init();")
-          pm = pm.replace("queue_delayed_work(system_freezable_wq, &chr_work, 0);", "// disabled MT6353 chr_work;")
-          pm = pm.replace("pwrkey_init(&pdev->dev);", "// disabled MT6353 pwrkey_init;")
-          pm = pm.replace("mt6755_rtc_cancel_reboot_alarm();", "// disabled MT6353 rtc_cancel;")
-          open(pmic_path, "w").write(pm)
+          pm_path = "linux/drivers/soc/mediatek/mt6755-pmic.c"
+          pm = open(pm_path).read()
+          for old, new in [
+              ("if (!battery_read(&vbat, &ichg))", "if (0 && !battery_read(&vbat, &ichg))"),
+              ("mt6755_pmic_rmw(0x0A", "// disabled: mt6755_pmic_rmw(0x0A"),
+              ("auxadc_hw_init();", "// disabled auxadc_hw_init();"),
+              ("chr_hw_init();", "// disabled chr_hw_init();"),
+              ("queue_delayed_work(system_freezable_wq, &chr_work, 0);", "// disabled chr_work;"),
+              ("pwrkey_init(&pdev->dev);", "// disabled pwrkey_init;"),
+              ("mt6755_rtc_cancel_reboot_alarm();", "// disabled rtc_cancel;")
+          ]:
+              pm = pm.replace(old, new)
+          open(pm_path, "w").write(pm)
 
-          # 3. Отключаем отложенную консоль в build.sh, чтобы сразу видеть лог на экране
+          br_path = "linux/drivers/soc/mediatek/mt6755-bringup.c"
+          open(br_path, "w").write(open(br_path).read().replace("arch_initcall(mt6755_bringup_lk_layers);", "// disabled"))
+
           b_path = "build.sh"
-          b = open(b_path).read()
-          b = b.replace('-e FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER', '-d FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER')
+          b = open(b_path).read().replace('-e FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER', '-d FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER')
+          b = b.replace('0xb00d0000', '0x444a0000').replace('0xb00c0000', '0x4449f000')
           open(b_path, "w").write(b)
 
-          # 4. Убираем планшетный модем 0x8e000000 из check-dtb.py
           c_path = "check-dtb.py"
-          c = open(c_path).read()
-          c = c.replace("(0x8e000000, 0xa000000, 'ccci-md'),", "")
-          open(c_path, "w").write(c)
+          open(c_path, "w").write(open(c_path).read().replace("(0x8e000000, 0xa000000, 'ccci-md'),", ""))
 
-          # 5. Адаптируем DTS под Sony Xperia XA (F3111)
           p = "linux/arch/arm64/boot/dts/mediatek/mt6750-k50v1-tablet.dts"
           s = open(p).read()
-          s = s.replace('model = "MT6750 tablet k50v1";', 'model = "Sony Xperia XA (F3111)";')
-          s = s.replace('compatible = "mediatek,k50v1-tablet", "mediatek,mt6755";',
-                        'compatible = "sony,tuba", "mediatek,k50v1-tablet", "mediatek,mt6755";')
-          s = s.replace('framebuffer@7f190000', 'framebuffer@7e130000')
-          s = s.replace('reg = <0x0 0x7f190000 0x0 0x3e8000>;', 'reg = <0x0 0x7e130000 0x0 0xc90000>;')
-          s = s.replace('reg = <0x0 0x7f190000 0x0 0xdb0000>;', 'reg = <0x0 0x7e130000 0x0 0xc90000>;')
-          s = s.replace('width = <800>;', 'width = <720>;')
-          s = s.replace('stride = <(800 * 4)>;', 'stride = <(720 * 4)>;')
-          s = s.replace('id-gpios = <&gpio 23 GPIO_ACTIVE_HIGH>;', 'id-gpios = <&gpio 78 GPIO_ACTIVE_HIGH>;')
-          s = s.replace('mediatek,restart-cycle-vemc;', '/* disabled MT6353 VEMC cycle */')
-          s = s.replace('minirdump@444f0000 {',
-                        'sony_modem@72000000 {\n\t\t\treg = <0x0 0x72000000 0x0 0x7000000>;\n\t\t\tno-map;\n\t\t};\n\n\t\tminirdump@444f0000 {')
-          s = s.replace('keypad: keypad { status = "disabled"; };',
-                        'keypad: keypad { status = "disabled"; };\n\t\tapirtx: apirtx { status = "disabled"; };\n\t\tgyroscope: gyroscope { status = "disabled"; };\n\t\talsps: alsps { status = "disabled"; };')
-          # Отключаем планшетные узлы (backlight PWM, i2c_1..3, mmc1), чтобы не трогать чужие GPIO/шины Sony
-          for node in [
-              'backlight: backlight {',
-              'mmc1: mmc@11240000 {',
-              'i2c_1: i2c@11008000 {',
-              'i2c_2: i2c@11009000 {',
-              'i2c_3: i2c@1100f000 {'
+          for old, new in [
+              ('model = "MT6750 tablet k50v1";', 'model = "Sony Xperia XA (F3111)";'),
+              ('compatible = "mediatek,k50v1-tablet", "mediatek,mt6755";', 'compatible = "sony,tuba", "mediatek,k50v1-tablet", "mediatek,mt6755";'),
+              ('framebuffer@7f190000', 'framebuffer@7e130000'),
+              ('reg = <0x0 0x7f190000 0x0 0x3e8000>;', 'reg = <0x0 0x7e130000 0x0 0xc90000>;'),
+              ('width = <800>;', 'width = <720>;'),
+              ('stride = <(800 * 4)>;', 'stride = <(720 * 4)>;'),
+              ('id-gpios = <&gpio 23 GPIO_ACTIVE_HIGH>;', 'id-gpios = <&gpio 78 GPIO_ACTIVE_HIGH>;'),
+              ('mediatek,restart-cycle-vemc;', '/* disabled */'),
+              ('keypad: keypad { status = "disabled"; };', 'keypad: keypad { status = "disabled"; };\n\t\tapirtx: apirtx { status = "disabled"; };\n\t\tgyroscope: gyroscope { status = "disabled"; };\n\t\talsps: alsps { status = "disabled"; };')
           ]:
+              s = s.replace(old, new)
+          for node in ['backlight: backlight {', 'mmc1: mmc@11240000 {', 'i2c_1: i2c@11008000 {', 'i2c_2: i2c@11009000 {', 'i2c_3: i2c@1100f000 {']:
               s = s.replace(node, node + '\n\t\tstatus = "disabled";')
           open(p, "w").write(s)
-          PYEOF
-
-      - name: Build kernel & DTB
-        id: build_kernel
-        run: |
-          ./build.sh config
-          ./build.sh
-
-      - name: Build boot-mainline-tuba.img
-        id: build_img
-        run: |
-          ./mkimage.sh tuba
-
-      - name: Upload raw kernel & DTB (if packaging fails)
-        if: failure() && steps.build_kernel.outcome == 'success'
-        uses: actions/upload-artifact@v4
-        with:
-          name: raw-kernel-dtb
-          if-no-files-found: ignore
-          path: |
-            out/arch/arm64/boot/Image.gz
-            out/arch/arm64/boot/dts/mediatek/mt6750-k50v1-tablet.dtb
-            out/Image.gz-dtb
-
-      - name: Upload boot image artifact
-        if: steps.build_img.outcome == 'success'
-        uses: actions/upload-artifact@v4
+          INNER
+      - name: Build
+        run: ./build.sh config && ./build.sh && ./mkimage.sh tuba
+      - uses: actions/upload-artifact@v4
         with:
           name: boot-mainline-tuba
           path: release/boot-mainline-tuba.img
