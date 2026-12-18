@@ -32,9 +32,35 @@ jobs:
           cd linux
           git am ../patches/linux/*.patch
 
-      - name: Adapt DTS for Sony Xperia XA (F3111)
+      - name: Adapt DTS and MT6351 safety patches for Sony Xperia XA (F3111)
         run: |
-          python3 - << 'PY'
+          python3 - << 'EOF'
+          import re
+
+          # 1. Вырезаем прямые записи в регистры MT6353 (0x0a8a и 0x02aa) из head.S
+          h_path = "linux/arch/arm64/kernel/head.S"
+          h = open(h_path).read()
+          h = re.sub(
+              r'/\*\s*Bring-up \(MT6755/MT6353\).*?BMARK\s+1',
+              'BMARK\t1',
+              h,
+              flags=re.S
+          )
+          open(h_path, "w").write(h)
+
+          # 2. Отключаем отложенную консоль в build.sh, чтобы сразу видеть лог на экране
+          b_path = "build.sh"
+          b = open(b_path).read()
+          b = b.replace('-e FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER', '-d FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER')
+          open(b_path, "w").write(b)
+
+          # 3. Убираем планшетный модем 0x8e000000 из check-dtb.py
+          c_path = "check-dtb.py"
+          c = open(c_path).read()
+          c = c.replace("(0x8e000000, 0xa000000, 'ccci-md'),", "")
+          open(c_path, "w").write(c)
+
+          # 4. Адаптируем DTS под Sony Xperia XA (F3111)
           p = "linux/arch/arm64/boot/dts/mediatek/mt6750-k50v1-tablet.dts"
           s = open(p).read()
           s = s.replace('model = "MT6750 tablet k50v1";', 'model = "Sony Xperia XA (F3111)";')
@@ -46,10 +72,13 @@ jobs:
           s = s.replace('width = <800>;', 'width = <720>;')
           s = s.replace('stride = <(800 * 4)>;', 'stride = <(720 * 4)>;')
           s = s.replace('id-gpios = <&gpio 23 GPIO_ACTIVE_HIGH>;', 'id-gpios = <&gpio 78 GPIO_ACTIVE_HIGH>;')
+          s = s.replace('mediatek,restart-cycle-vemc;', '/* disabled MT6353 VEMC cycle */')
+          s = s.replace('minirdump@444f0000 {',
+                        'sony_modem@72000000 {\n\t\t\treg = <0x0 0x72000000 0x0 0x7000000>;\n\t\t\tno-map;\n\t\t};\n\n\t\tminirdump@444f0000 {')
           s = s.replace('keypad: keypad { status = "disabled"; };',
                         'keypad: keypad { status = "disabled"; };\n\t\tapirtx: apirtx { status = "disabled"; };\n\t\tgyroscope: gyroscope { status = "disabled"; };\n\t\talsps: alsps { status = "disabled"; };')
           open(p, "w").write(s)
-          PY
+          EOF
 
       - name: Build kernel & DTB
         id: build_kernel
