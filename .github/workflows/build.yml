@@ -32,6 +32,25 @@ jobs:
           cd linux
           git am ../patches/linux/*.patch
 
+      - name: Adapt DTS for Sony Xperia XA (F3111)
+        run: |
+          python3 - << 'PY'
+          p = "linux/arch/arm64/boot/dts/mediatek/mt6750-k50v1-tablet.dts"
+          s = open(p).read()
+          s = s.replace('model = "MT6750 tablet k50v1";', 'model = "Sony Xperia XA (F3111)";')
+          s = s.replace('compatible = "mediatek,k50v1-tablet", "mediatek,mt6755";',
+                        'compatible = "sony,tuba", "mediatek,k50v1-tablet", "mediatek,mt6755";')
+          s = s.replace('framebuffer@7f190000', 'framebuffer@7e130000')
+          s = s.replace('reg = <0x0 0x7f190000 0x0 0x3e8000>;', 'reg = <0x0 0x7e130000 0x0 0xc90000>;')
+          s = s.replace('reg = <0x0 0x7f190000 0x0 0xdb0000>;', 'reg = <0x0 0x7e130000 0x0 0xc90000>;')
+          s = s.replace('width = <800>;', 'width = <720>;')
+          s = s.replace('stride = <(800 * 4)>;', 'stride = <(720 * 4)>;')
+          s = s.replace('id-gpios = <&gpio 23 GPIO_ACTIVE_HIGH>;', 'id-gpios = <&gpio 78 GPIO_ACTIVE_HIGH>;')
+          s = s.replace('keypad: keypad { status = "disabled"; };',
+                        'keypad: keypad { status = "disabled"; };\n\t\tapirtx: apirtx { status = "disabled"; };\n\t\tgyroscope: gyroscope { status = "disabled"; };\n\t\talsps: alsps { status = "disabled"; };')
+          open(p, "w").write(s)
+          PY
+
       - name: Build kernel & DTB
         run: |
           ./build.sh config
